@@ -18,11 +18,13 @@ use crate::types::Move;
 const TT_MB: usize = 64;
 
 /// What a finished search hands back.
-///
-/// Not the score: nothing on the screen shows one, and a figure carried across the
-/// bridge that nobody reads is a figure nobody keeps true.
+#[derive(Clone, Copy, Debug)]
 pub struct Thought {
     pub best: Move,
+    /// The search's score for the side to move, in internal units; `None` for a book
+    /// move, which was recited rather than judged, and in the browser, where it is not
+    /// carried across the bridge. The studio weighs a draw offer with it.
+    pub score: Option<i32>,
     /// The reply the engine expects: the second move of its own principal variation.
     /// What it goes on turning over while the player thinks about theirs.
     pub ponder: Option<Move>,
@@ -33,7 +35,7 @@ pub struct Thought {
 /// Long enough that the figure sits still rather than flickering a different number
 /// every frame, short enough that it answers a search starting or stopping while the
 /// player is still looking at it.
-#[cfg(feature = "gui")]
+#[cfg(not(target_arch = "wasm32"))]
 const RATE_WINDOW_MS: u64 = 500;
 
 /// How fast the engine is searching, read off the wall clock.
@@ -46,7 +48,7 @@ const RATE_WINDOW_MS: u64 = 500;
 /// The engine thread publishes its count every 512 nodes, and the count starts again
 /// from zero with every search; the meter adds up how far it moved between readings,
 /// taking a fall as a new search.
-#[cfg(feature = "gui")]
+#[cfg(not(target_arch = "wasm32"))]
 struct Rate {
     counter: std::sync::Arc<crate::threads::NodeCounter>,
     opened: crate::time::Instant,
@@ -55,7 +57,7 @@ struct Rate {
     shown: Option<u32>,
 }
 
-#[cfg(feature = "gui")]
+#[cfg(not(target_arch = "wasm32"))]
 impl Rate {
     fn new(counter: std::sync::Arc<crate::threads::NodeCounter>) -> Rate {
         let last = counter.get();
@@ -93,7 +95,7 @@ impl Rate {
 // Desktop: a thread of its own
 // ============================================================
 
-#[cfg(feature = "gui")]
+#[cfg(not(target_arch = "wasm32"))]
 mod desktop {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -132,6 +134,7 @@ mod desktop {
 
     struct Answer {
         best: Move,
+        score: Option<i32>,
         ponder: Option<Move>,
         generation: u64,
     }
@@ -320,6 +323,7 @@ mod desktop {
                         self.busy = Busy::Idle;
                         return Some(Thought {
                             best: answer.best,
+                            score: answer.score,
                             ponder: answer.ponder,
                         });
                     }
@@ -414,6 +418,10 @@ mod desktop {
                     skill::set(skill::FULL_STRENGTH, 0);
                     let answer = Answer {
                         best: booked.unwrap_or(td.best_move),
+                        score: booked
+                            .is_none()
+                            .then(|| td.root_moves.first().map(|m| m.score))
+                            .flatten(),
                         // A book move has no expected reply: it was recited, not judged,
                         // and there is no line behind it.
                         ponder: booked.is_none().then(|| expected_reply(&td)).flatten(),
@@ -454,14 +462,14 @@ mod desktop {
     }
 }
 
-#[cfg(feature = "gui")]
+#[cfg(not(target_arch = "wasm32"))]
 pub use desktop::Engine;
 
 // ============================================================
 // Browser: a Web Worker, spoken to in UCI
 // ============================================================
 
-#[cfg(all(feature = "gui-core", not(feature = "gui")))]
+#[cfg(all(target_arch = "wasm32", feature = "gui-core"))]
 mod web {
     use super::{TT_MB, Thought};
     use crate::position::Position;
@@ -615,6 +623,7 @@ mod web {
                 // for its principal variation, and this side does not ponder anyway.
                 return Some(Thought {
                     best: mv,
+                    score: None,
                     ponder: None,
                 });
             }
@@ -684,7 +693,7 @@ mod web {
     }
 }
 
-#[cfg(all(feature = "gui-core", not(feature = "gui")))]
+#[cfg(all(target_arch = "wasm32", feature = "gui-core"))]
 pub use web::Engine;
 
 pub const MAX_LEVEL: u8 = skill::FULL_STRENGTH as u8;
@@ -714,7 +723,7 @@ pub fn level_limits(level: u8, clock: Option<(u64, u64)>) -> SearchLimits {
     }
 }
 
-#[cfg(all(test, feature = "gui"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod ponder_tests {
     use super::*;
     use crate::position::Position;

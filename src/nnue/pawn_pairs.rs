@@ -237,6 +237,67 @@ fn emit_partners<const N: usize>(
     }
 }
 
+/// [`collect_delta_for_pov`] for both perspectives in one walk.
+///
+/// The pawns that changed and their partners are the same squares seen from either
+/// side: only the identities differ, by the orientation of each side's king and by
+/// which colour is the perspective's own. The walk over the changed pawns and their
+/// windows is done once, and each pair is indexed twice.
+///
+/// `old` and `new` are `[white, black]`. `subs[pov]` and `adds[pov]` receive the same
+/// number of pairs for both perspectives: `(n_subs, n_adds)`. Their order differs from
+/// [`collect_delta_for_pov`]'s (white pawns first here, the perspective's own first
+/// there), which the accumulator cannot tell: its sums are wrapping.
+pub fn collect_delta_both<const N: usize>(
+    old: [u64; 2],
+    new: [u64; 2],
+    mirrored: [bool; 2],
+    subs: &mut [[u32; N]; 2],
+    adds: &mut [[u32; N]; 2],
+) -> (usize, usize) {
+    let flips = [7 * mirrored[0] as usize, (7 * mirrored[1] as usize) ^ 56];
+    let n_subs = emit_touching_both([old[0] & !new[0], old[1] & !new[1]], old, flips, subs);
+    let n_adds = emit_touching_both([new[0] & !old[0], new[1] & !old[1]], new, flips, adds);
+    (n_subs, n_adds)
+}
+
+/// [`emit_touching`] for both perspectives: `changed` and `set` are `[white, black]`,
+/// `flips` the square orientation of each perspective.
+fn emit_touching_both<const N: usize>(
+    mut changed: [u64; 2],
+    mut set: [u64; 2],
+    flips: [usize; 2],
+    out: &mut [[u32; N]; 2],
+) -> usize {
+    debug_assert!(
+        changed[0] & !set[0] == 0 && changed[1] & !set[1] == 0,
+        "a changed pawn must belong to the set its pairs are taken from"
+    );
+    // The identity of the pawn of `color` on `sq` for `pov`: its own pawns in 0..48,
+    // the other side's in 48..96.
+    let id = |sq: Square, color: usize, pov: usize| pawn_id(sq, 48 * (color ^ pov), flips[pov]);
+    let mut n = 0usize;
+    for color in 0..2 {
+        while changed[color] != 0 {
+            let sq = pop_lsb(&mut changed[color]);
+            set[color] &= !(1u64 << sq.0);
+            let ids = [id(sq, color, 0), id(sq, color, 1)];
+            let window = PP_MASK[sq.index()];
+            for partner_color in 0..2 {
+                let mut partners = set[partner_color] & window;
+                while partners != 0 {
+                    let t = pop_lsb(&mut partners);
+                    debug_assert!(n < N, "too many pawn-pair changes for a buffer of {N}");
+                    out[0][n] = pair_index(ids[0], id(t, partner_color, 0)) as u32;
+                    out[1][n] = pair_index(ids[1], id(t, partner_color, 1)) as u32;
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
 /// Dump sorted pawn-pair indices for both perspectives (STM first).
 pub fn dump_features(pos: &Position) {
     let stm = pos.side_to_move;
@@ -342,6 +403,61 @@ mod tests {
                         assert_eq!(
                             add_set, gained,
                             "{fen} {mv:?} pov {pov} mirrored {mirrored}"
+                        );
+                        checked += 1;
+                    }
+                }
+                pos.unmake_move(mv);
+            }
+        }
+        assert!(checked > 1000, "only {checked} cases checked");
+    }
+
+    /// The walk shared by both perspectives must emit, for each of them, the pairs its
+    /// own walk emits: every legal move of every bench position, the four mirrorings.
+    #[test]
+    fn the_shared_delta_emits_what_each_perspective_emits_alone() {
+        use crate::bench::POSITIONS;
+        use crate::movegen;
+        use crate::types::{ArrayBuf, Move};
+
+        let mut checked = 0usize;
+        for fen in POSITIONS.iter() {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let old = [pos.pieces[Piece::WHITE_PAWN.index()], pos.pieces[Piece::BLACK_PAWN.index()]];
+            let mut buf = ArrayBuf::<Move, 256>::new();
+            let n_moves = movegen::generate_legal_moves(&pos, &mut buf);
+            for i in 0..n_moves {
+                let mv = buf[i];
+                pos.make_move(mv);
+                let new =
+                    [pos.pieces[Piece::WHITE_PAWN.index()], pos.pieces[Piece::BLACK_PAWN.index()]];
+                for mirrored in [[false, false], [false, true], [true, false], [true, true]] {
+                    let mut subs = [[0u32; MAX_DELTA_PAIRS]; 2];
+                    let mut adds = [[0u32; MAX_DELTA_PAIRS]; 2];
+                    let (ns, na) = collect_delta_both(old, new, mirrored, &mut subs, &mut adds);
+                    for pov in 0..2 {
+                        let mut want_subs = [0u32; MAX_DELTA_PAIRS];
+                        let mut want_adds = [0u32; MAX_DELTA_PAIRS];
+                        let (ws, wa) = collect_delta_for_pov(
+                            old[0], old[1], new[0], new[1], pov, mirrored[pov],
+                            &mut want_subs, &mut want_adds,
+                        );
+                        let sorted = |v: &[u32]| {
+                            let mut v = v.to_vec();
+                            v.sort_unstable();
+                            v
+                        };
+                        assert_eq!((ns, na), (ws, wa), "{fen} {mv:?} pov {pov}: counts");
+                        assert_eq!(
+                            sorted(&subs[pov][..ns]),
+                            sorted(&want_subs[..ws]),
+                            "{fen} {mv:?} pov {pov} {mirrored:?}: subs"
+                        );
+                        assert_eq!(
+                            sorted(&adds[pov][..na]),
+                            sorted(&want_adds[..wa]),
+                            "{fen} {mv:?} pov {pov} {mirrored:?}: adds"
                         );
                         checked += 1;
                     }

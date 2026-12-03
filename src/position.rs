@@ -1024,6 +1024,16 @@ impl Position {
             }
         }
 
+        // 10. Nor where no capture on it is legal: the condition make_move records the
+        // square on.
+        if pos.ep_square != Square::NONE {
+            let us = pos.side_to_move;
+            let pushed = Square((pos.ep_square.0 as i8 - pawn_push(us)) as u8);
+            if !pos.en_passant_capture_exists(pos.ep_square, pushed, !us, pos.occupied()) {
+                pos.ep_square = Square::NONE;
+            }
+        }
+
         // Compute Zobrist key from scratch
         pos.key = pos.compute_key();
         pos.pawn_key = pos.compute_pawn_key();
@@ -1216,6 +1226,41 @@ impl Position {
         key
     }
 
+    /// Whether, once a pawn of `pusher` stands on `pushed` having crossed `ep`, a pawn
+    /// of the other side can take it en passant without leaving its own king in check.
+    /// `occ` is the occupancy with the push made: the position itself may still be the
+    /// one before it, a pawn push moving neither a king, a slider, nor the other side's
+    /// pawns.
+    ///
+    /// The two pawns leave their rank at once, so each capture is tried: what remains
+    /// to attack the king afterwards can only be a slider.
+    pub(crate) fn en_passant_capture_exists(
+        &self,
+        ep: Square,
+        pushed: Square,
+        pusher: Color,
+        occ: u64,
+    ) -> bool {
+        let taker = !pusher;
+        let mut takers = pawn_attacks(ep, pusher) & self.piece_type_bb(PieceType::Pawn, taker);
+        if takers == 0 {
+            return false;
+        }
+        let ksq = self.king_sq(taker);
+        let queens = self.piece_type_bb(PieceType::Queen, pusher);
+        let diagonal = self.piece_type_bb(PieceType::Bishop, pusher) | queens;
+        let straight = self.piece_type_bb(PieceType::Rook, pusher) | queens;
+        while takers != 0 {
+            let from = pop_lsb(&mut takers);
+            let after = (occ ^ from.bb() ^ pushed.bb()) | ep.bb();
+            if bishop_attacks(ksq, after) & diagonal == 0 && rook_attacks(ksq, after) & straight == 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     // ============================================================
     // make_move
     // ============================================================
@@ -1330,8 +1375,10 @@ impl Position {
                     let diff = (to.0 as i8) - (from.0 as i8);
                     if diff.abs() == 16 {
                         let ep = Square((from.0 as i8 + diff / 2) as u8);
-                        // Only set EP if an enemy pawn can actually capture
-                        if pawn_attacks(ep, us) & self.piece_type_bb(PieceType::Pawn, them) != 0 {
+                        // Only set EP if an enemy pawn can legally capture: the square is
+                        // part of the key, and a right no move can use must not tell
+                        // two identical positions apart (a repetition would go unseen).
+                        if self.en_passant_capture_exists(ep, to, us, self.occupied()) {
                             self.ep_square = ep;
                             self.key ^= ZOBRIST.ep[ep.file() as usize];
                         }
@@ -1754,6 +1801,18 @@ impl Position {
     /// only threefold triggers. See `draw_by_repetition` for details.
     pub fn is_draw(&self, search_ply: i32) -> bool {
         self.draw_by_fifty_move_rule() || self.draw_by_repetition(search_ply)
+    }
+
+    /// Key of the transposition table: the Zobrist key with the fifty-move bucket of
+    /// the halfmove clock mixed in (`zobrist::fifty_key`). Only the table uses it;
+    /// repetition detection, the opening book and every other lookup keep `key`.
+    #[inline(always)]
+    pub fn tt_key(&self) -> u64 {
+        if self.halfmove_clock <= crate::zobrist::FIFTY_PLAIN_MAX {
+            debug_assert!(crate::zobrist::fifty_key(self.halfmove_clock) == 0);
+            return self.key;
+        }
+        self.key ^ crate::zobrist::fifty_key(self.halfmove_clock)
     }
 
     /// 50-move rule: draw if halfmove_clock >= 100, unless it's checkmate.
@@ -2712,6 +2771,52 @@ pub(crate) mod tests {
             moves.push(format!("{f}{}{f}{}", 7 - step, 6 - step));
         }
         moves
+    }
+
+    /// A double push whose en passant capture would be illegal leaves no right behind:
+    /// the position is the one without the square, and has its key. Here the capture
+    /// f4xe3 would empty the fourth rank between the rook on b4 and the king on h4.
+    #[test]
+    fn a_double_push_no_pawn_can_legally_answer_records_no_square() {
+        let mut pos = Position::from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1").unwrap();
+        let push = crate::uci::parse_uci_move(&pos, "e2e4").unwrap();
+        pos.make_move(push);
+        assert_eq!(pos.ep_square, Square::NONE, "an unusable en passant right was recorded");
+        let plain = Position::from_fen("8/2p5/3p4/KP5r/1R2Pp1k/8/6P1/8 b - - 0 1").unwrap();
+        assert_eq!(pos.key, plain.key, "the push and the plain position differ in key");
+        // Written in a FEN, the same right is dropped the same way.
+        let written = Position::from_fen("8/2p5/3p4/KP5r/1R2Pp1k/8/6P1/8 b - e3 0 1").unwrap();
+        assert_eq!(written.ep_square, Square::NONE);
+        assert_eq!(written.key, plain.key);
+    }
+
+    /// A capture that is legal is still recorded, and still hashed.
+    #[test]
+    fn a_double_push_a_pawn_can_legally_answer_records_its_square() {
+        let mut pos = Position::from_fen("4k3/8/8/8/3p4/8/4P3/4K3 w - - 0 1").unwrap();
+        let push = crate::uci::parse_uci_move(&pos, "e2e4").unwrap();
+        pos.make_move(push);
+        assert_eq!(pos.ep_square, Square::from_string("e3").unwrap());
+        let plain = Position::from_fen("4k3/8/8/8/3pP3/8/8/4K3 b - - 0 1").unwrap();
+        assert_ne!(pos.key, plain.key, "a usable right must tell the two positions apart");
+    }
+
+    /// The repetition an unusable right used to hide: the position after the push comes
+    /// back four plies later, the same in every respect.
+    #[test]
+    fn a_repetition_after_an_unanswerable_double_push_is_seen() {
+        let mut pos = Position::from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1").unwrap();
+        let play = |pos: &mut Position, uci: &str| {
+            let m = crate::uci::parse_uci_move(pos, uci).unwrap_or_else(|| panic!("{uci} refused"));
+            pos.make_move(m);
+        };
+        play(&mut pos, "e2e4");
+        let after_push = pos.key;
+        for uci in ["h5h6", "b4b3", "h6h5", "b3b4"] {
+            play(&mut pos, uci);
+        }
+        assert_eq!(pos.key, after_push, "the same position came back under another key");
+        assert!(pos.repetition != 0, "the repetition was not detected");
     }
 
     /// Trimming the game history changes nothing any rule can see: repetitions,

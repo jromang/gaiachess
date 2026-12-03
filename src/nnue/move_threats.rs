@@ -2,12 +2,17 @@
 // Hand-vectorised code: the loop index walks register halves and quarters in lockstep
 // with the tables they are matched against.
 #![allow(clippy::needless_range_loop)]
-//! Threat changes recorded when a move is played.
+//! Threat changes of the moves played, recorded when an accumulator needs them.
 //!
-//! `Network::push` runs before `make_move`, with the board before the move at hand. It
-//! records here the attacks the move creates and destroys, as entries that carry no
-//! perspective, and the threat accumulator of the ply maps them to feature indices and
-//! applies them when it is first needed (`threats.rs`).
+//! `Network::push` only notes the move. The attacks it creates and destroys are
+//! recorded here when the accumulator of its ply is first brought up to date, as
+//! entries that carry no perspective, which `threats.rs` maps to feature indices and
+//! applies. Many plies are never evaluated (a table cutoff, a check, a pruned child):
+//! their moves are never recorded at all.
+//!
+//! By then the board has moved on: the record starts from the current board and takes
+//! the pending moves back one by one, the last first, recording each on the board it
+//! was played on.
 //!
 //! A move is played as a short sequence of elementary changes, each one read on the
 //! board it is made on: a piece leaves a square, a piece arrives on one, or the piece on
@@ -17,6 +22,11 @@
 //! blocks. A turn records the attacks of the old piece and of the new one; occupancy
 //! does not change, so no line opens or closes. Rays start one square from the focus,
 //! so a departure reads the same board whether the focus is still occupied or not.
+//!
+//! Along the line a piece moves on, the two halves of the move would record the same
+//! attack with opposite signs: the slider the departure lets through is stopped again
+//! by the arrival, or was let through onto a captured piece that leaves with its
+//! attackers. Those pairs sum to nothing and are left out of both halves.
 //!
 //! Attacks by a king and attacks on a king are never recorded: no feature encodes
 //! them. Every other pair is, even those the feature set leaves out (pawn → bishop,
@@ -37,7 +47,7 @@ use crate::types::{
     pawn_push,
 };
 
-use super::accumulator::AccDelta;
+use super::accumulator::{AccDelta, Accumulator};
 
 // ============================================================
 // The record
@@ -74,7 +84,7 @@ pub(super) fn decode(e: u32) -> (Piece, usize, Piece, usize) {
     )
 }
 
-/// What a move changed, as recorded when it was played.
+/// What a move changed.
 #[derive(Clone, Copy)]
 pub(crate) struct MoveThreats {
     adds: [MaybeUninit<u32>; MOVE_THREATS_CAP],
@@ -84,8 +94,6 @@ pub(crate) struct MoveThreats {
     /// White and black pawns before and after the move, for the pawn-pair delta.
     pub(super) pawns_before: [u64; 2],
     pub(super) pawns_after: [u64; 2],
-    /// Both kings after the move: a side whose king changed half starts afresh.
-    pub(super) king_sq: [Square; 2],
 }
 
 impl MoveThreats {
@@ -97,7 +105,6 @@ impl MoveThreats {
             n_subs: 0,
             pawns_before: [0; 2],
             pawns_after: [0; 2],
-            king_sq: [Square::NONE; 2],
         }
     }
 
@@ -168,11 +175,20 @@ trait RayBackend {
     /// Put `piece` (or `Piece::NONE`) on `sq`.
     unsafe fn set(board: &mut Self::Board, sq: Square, piece: Piece);
 
-    /// `piece` arrives on `sq` (`add`) or leaves it.
-    unsafe fn change(out: &mut MoveThreats, board: &Self::Board, piece: Piece, sq: Square, add: bool);
+    /// What the two halves of a move from `from` to `to` leave out, as this backend
+    /// names it: `(along, toward)`, the line through both squares for `change`, and
+    /// the way from `to` back to `from` for `mutate`. Both are 0 when the squares
+    /// share no line.
+    fn skips(from: Square, to: Square) -> (u64, u64);
 
-    /// The piece on `sq` turns from `old` into `new`.
-    unsafe fn mutate(out: &mut MoveThreats, board: &Self::Board, old: Piece, new: Piece, sq: Square);
+    /// `piece` arrives on `sq` (`add`) or leaves it. The line changes along the line
+    /// `along` are left out; 0 keeps every line.
+    unsafe fn change(out: &mut MoveThreats, board: &Self::Board, piece: Piece, sq: Square, add: bool, along: u64);
+
+    /// The piece on `sq` turns from `old` into `new`. The attacks between `old` and the
+    /// first piece on the way `toward`, to the empty square the capturing piece left,
+    /// are left out; 0 keeps them all.
+    unsafe fn mutate(out: &mut MoveThreats, board: &Self::Board, old: Piece, new: Piece, sq: Square, toward: u64);
 }
 
 #[inline(always)]
@@ -180,127 +196,151 @@ const fn is_king(p: Piece) -> bool {
     p.0 >> 1 == PieceType::King as u8
 }
 
-/// The pawns and kings after the move, which the record keeps for the pawn pairs and
-/// for the mirroring check.
+/// The white and black pawns before the move of `delta`, from those after it.
 #[inline(always)]
-fn record_pawns_and_kings(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
+fn pawns_before(delta: &AccDelta, after: [u64; 2]) -> [u64; 2] {
     let mv = delta.mv;
     let from = mv.from_sq();
     let to = mv.to_sq();
     let moved = delta.moved_piece;
     let captured = delta.captured_piece;
 
-    let before = [
-        pos.pieces[Piece::WHITE_PAWN.index()],
-        pos.pieces[Piece::BLACK_PAWN.index()],
-    ];
-    let mut after = before;
-    let mut kings = [pos.king_sq(Color::White), pos.king_sq(Color::Black)];
+    let mut before = after;
     match mv.move_type() {
-        MT_CASTLING => kings[moved.color().index()] = mv.castle_king_to(),
+        MT_CASTLING => {}
         MT_EN_PASSANT => {
             let us = moved.color().index();
             let cap_sq = Square((to.0 as i8 - pawn_push(moved.color())) as u8);
-            after[us] = (after[us] & !from.bb()) | to.bb();
-            after[us ^ 1] &= !cap_sq.bb();
+            before[us] = (before[us] & !to.bb()) | from.bb();
+            before[us ^ 1] |= cap_sq.bb();
         }
         mt => {
             if moved.piece_type() == PieceType::Pawn {
                 let us = moved.color().index();
-                after[us] &= !from.bb();
+                // A promoted pawn left no pawn on `to`.
                 if mt != MT_PROMOTION {
-                    after[us] |= to.bb();
+                    before[us] &= !to.bb();
                 }
-            } else if is_king(moved) {
-                kings[moved.color().index()] = to;
+                before[us] |= from.bb();
             }
             if captured != Piece::NONE && captured.piece_type() == PieceType::Pawn {
-                after[captured.color().index()] &= !to.bb();
+                before[captured.color().index()] |= to.bb();
             }
         }
     }
-    out.pawns_before = before;
-    out.pawns_after = after;
-    out.king_sq = kings;
+    before
 }
 
-/// Record `delta` on `pos`, the board before the move, through backend `B`.
+/// Record the move of `delta` and take it back: `board` is the position after the move
+/// on entry, the position before it on return.
 #[inline(always)]
-unsafe fn record_with<B: RayBackend>(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-    out.n_adds = 0;
-    out.n_subs = 0;
-    record_pawns_and_kings(pos, delta, out);
-
+unsafe fn record_back<B: RayBackend>(board: &mut B::Board, delta: &AccDelta, out: &mut MoveThreats) {
     let mv = delta.mv;
     debug_assert!(mv != crate::types::Move::NONE, "a null move records nothing");
     let from = mv.from_sq();
     let to = mv.to_sq();
     let moved = delta.moved_piece;
     let captured = delta.captured_piece;
-    let mut board = B::load(pos);
 
     match mv.move_type() {
-        MT_NORMAL => {
-            B::set(&mut board, from, Piece::NONE);
-            B::change(out, &board, moved, from, false);
-            if captured == Piece::NONE {
-                B::change(out, &board, moved, to, true);
+        mt @ (MT_NORMAL | MT_PROMOTION) => {
+            // What stands on `to` once the move is played.
+            let placed = if mt == MT_PROMOTION {
+                Piece::new(mv.promo_type(), moved.color())
             } else {
-                B::mutate(out, &board, captured, moved, to);
-            }
-        }
-        MT_PROMOTION => {
-            let promo = Piece::new(mv.promo_type(), moved.color());
-            B::set(&mut board, from, Piece::NONE);
-            B::change(out, &board, moved, from, false);
+                moved
+            };
+            // `from` is empty already; with `to` as it was before the move, this is
+            // the board both changes are read on. The line changes along the move
+            // cancel between the two, and are left out of both.
+            let (along, toward) = B::skips(from, to);
+            B::set(board, to, captured);
+            B::change(out, board, moved, from, false, along);
             if captured == Piece::NONE {
-                B::change(out, &board, promo, to, true);
+                B::change(out, board, placed, to, true, along);
             } else {
-                B::mutate(out, &board, captured, promo, to);
+                B::mutate(out, board, captured, placed, to, toward);
             }
+            B::set(board, from, moved);
         }
         MT_EN_PASSANT => {
             let cap_sq = Square((to.0 as i8 - pawn_push(moved.color())) as u8);
-            B::set(&mut board, from, Piece::NONE);
-            B::change(out, &board, moved, from, false);
-            B::change(out, &board, moved, to, true);
-            B::set(&mut board, to, moved);
-            B::change(out, &board, captured, cap_sq, false);
+            B::set(board, to, Piece::NONE);
+            B::set(board, cap_sq, captured);
+            B::change(out, board, moved, from, false, 0);
+            B::change(out, board, moved, to, true, 0);
+            B::set(board, to, moved);
+            B::change(out, board, captured, cap_sq, false, 0);
+            B::set(board, to, Piece::NONE);
+            B::set(board, from, moved);
         }
         MT_CASTLING => {
-            // Both pieces leave before either arrives: in Chess960 the king may land
-            // where the rook stood, or the other way round.
             let rook = Piece::new(PieceType::Rook, moved.color());
             let king_to = mv.castle_king_to();
             let rook_from = to;
             let rook_to = mv.castle_rook_to();
             let king_moves = from != king_to;
             let rook_moves = rook_from != rook_to;
+            // Back to the board before the move, both pieces off before either is put
+            // back: in Chess960 the king may land where the rook stood, or the other
+            // way round.
+            B::set(board, king_to, Piece::NONE);
+            B::set(board, rook_to, Piece::NONE);
+            B::set(board, from, moved);
+            B::set(board, rook_from, rook);
+            // Then the move again on a copy, both pieces leaving before either arrives.
+            let mut board = *board;
             if king_moves {
-                B::change(out, &board, moved, from, false);
+                B::change(out, &board, moved, from, false, 0);
                 B::set(&mut board, from, Piece::NONE);
             }
             if rook_moves {
-                B::change(out, &board, rook, rook_from, false);
+                B::change(out, &board, rook, rook_from, false, 0);
                 B::set(&mut board, rook_from, Piece::NONE);
             }
             if king_moves {
                 B::set(&mut board, king_to, moved);
-                B::change(out, &board, moved, king_to, true);
+                B::change(out, &board, moved, king_to, true, 0);
             }
             if rook_moves {
                 B::set(&mut board, rook_to, rook);
-                B::change(out, &board, rook, rook_to, true);
+                B::change(out, &board, rook, rook_to, true, 0);
             }
         }
         _ => debug_assert!(false, "unknown move type"),
     }
 }
 
-/// Record the threat changes of `delta`, played on `pos`, on the fastest path this CPU
-/// has. Every path records the same entries.
+/// Record the moves into `plies`, consecutive plies of the stack whose last one holds
+/// `pos`, through backend `B`: from the board of `pos`, the last move first.
 #[inline(always)]
-pub(crate) fn record(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
+unsafe fn catch_up_with<B: RayBackend>(pos: &Position, plies: &mut [Accumulator]) {
+    let mut board = B::load(pos);
+    let mut pawns = [
+        pos.pieces[Piece::WHITE_PAWN.index()],
+        pos.pieces[Piece::BLACK_PAWN.index()],
+    ];
+    for acc in plies.iter_mut().rev() {
+        let delta = acc.delta;
+        // A null move changes no board, and its ply reads no record.
+        if delta.mv == crate::types::Move::NONE {
+            continue;
+        }
+        let out = &mut acc.moved;
+        out.n_adds = 0;
+        out.n_subs = 0;
+        out.pawns_after = pawns;
+        pawns = pawns_before(&delta, pawns);
+        out.pawns_before = pawns;
+        record_back::<B>(&mut board, &delta, out);
+    }
+}
+
+/// Record the threat changes of the moves into `plies`, consecutive plies of the stack
+/// whose last one holds `pos`, on the fastest path this CPU has. Every path records the
+/// same entries.
+#[inline(always)]
+pub(crate) fn catch_up(pos: &Position, plies: &mut [Accumulator]) {
     // SAFETY: each path below runs only where its instructions exist: pinned by the
     // build target, or elected from CPUID by `cpu::resolve`.
     unsafe {
@@ -312,18 +352,18 @@ pub(crate) fn record(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
                 target_feature = "avx512vbmi",
                 target_feature = "avx512vbmi2"
             )) {
-                x86::record_vbmi2(pos, delta, out)
+                x86::catch_up_vbmi2(pos, plies)
             } else {
-                (crate::cpu::get().move_threats)(pos, delta, out)
+                (crate::cpu::get().move_threats)(pos, plies)
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            neon::record(pos, delta, out)
+            neon::catch_up(pos, plies)
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            wasm::record(pos, delta, out)
+            wasm::catch_up(pos, plies)
         }
         #[cfg(not(any(
             target_arch = "x86_64",
@@ -331,7 +371,7 @@ pub(crate) fn record(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
             all(target_arch = "wasm32", target_feature = "simd128"),
         )))]
         {
-            record_scalar(pos, delta, out)
+            catch_up_scalar(pos, plies)
         }
     }
 }
@@ -379,9 +419,10 @@ impl BitBoard {
         }
     }
 
-    /// The attacks of `piece` on `sq` and on it, all with sign `add`.
+    /// The attacks of `piece` on `sq` and on it, all with sign `add`, but for those
+    /// with the pieces of `skip`.
     #[inline(always)]
-    fn focus(&self, out: &mut MoveThreats, l: &Lines, piece: Piece, sq: Square, add: bool) {
+    fn focus(&self, out: &mut MoveThreats, l: &Lines, piece: Piece, sq: Square, add: bool, skip: u64) {
         let p = &self.pieces;
         let attacks = match piece.piece_type() {
             PieceType::Pawn => pawn_attacks(sq, piece.color()),
@@ -391,7 +432,7 @@ impl BitBoard {
             PieceType::Queen => l.bishop | l.rook,
             PieceType::King => 0,
         };
-        let mut targets = attacks & self.occ & !l.kings;
+        let mut targets = attacks & self.occ & !l.kings & !skip;
         while targets != 0 {
             let t = pop_lsb(&mut targets);
             out.push(add, entry(piece.0, sq.0, self.mailbox[t.index()].0, t.0));
@@ -403,6 +444,7 @@ impl BitBoard {
             | (knights & knight_attacks(sq))
             | (l.diagonal_sliders & l.bishop)
             | (l.straight_sliders & l.rook);
+        attackers &= !skip;
         while attackers != 0 {
             let a = pop_lsb(&mut attackers);
             out.push(add, entry(self.mailbox[a.index()].0, a.0, piece.0, sq.0));
@@ -410,11 +452,12 @@ impl BitBoard {
     }
 
     /// The attacks of the sliders that see `sq` on the first piece behind it: lost when
-    /// a piece arrives on `sq` (`add`), gained when it leaves.
+    /// a piece arrives on `sq` (`add`), gained when it leaves. The sliders of `skip`
+    /// are left out.
     #[inline(always)]
-    fn lines_through(&self, out: &mut MoveThreats, l: &Lines, sq: Square, add: bool) {
+    fn lines_through(&self, out: &mut MoveThreats, l: &Lines, sq: Square, add: bool, skip: u64) {
         let seen = l.bishop | l.rook;
-        let mut sliders = (l.diagonal_sliders & l.bishop) | (l.straight_sliders & l.rook);
+        let mut sliders = ((l.diagonal_sliders & l.bishop) | (l.straight_sliders & l.rook)) & !skip;
         while sliders != 0 {
             let s = pop_lsb(&mut sliders);
             // The part of the line beyond `sq`, away from the slider, up to its first
@@ -457,31 +500,51 @@ impl RayBackend for Scalar {
         b.mailbox[sq.index()] = piece;
     }
 
+    /// The squares of the line through both, and the square `from`.
     #[inline]
-    unsafe fn change(out: &mut MoveThreats, b: &BitBoard, piece: Piece, sq: Square, add: bool) {
-        let l = b.lines(sq);
-        if !is_king(piece) {
-            b.focus(out, &l, piece, sq, add);
-        }
-        b.lines_through(out, &l, sq, add);
+    fn skips(from: Square, to: Square) -> (u64, u64) {
+        let line = line_bb(from, to);
+        (line, if line != 0 { from.bb() } else { 0 })
     }
 
     #[inline]
-    unsafe fn mutate(out: &mut MoveThreats, b: &BitBoard, old: Piece, new: Piece, sq: Square) {
+    unsafe fn change(out: &mut MoveThreats, b: &BitBoard, piece: Piece, sq: Square, add: bool, along: u64) {
         let l = b.lines(sq);
+        if !is_king(piece) {
+            b.focus(out, &l, piece, sq, add, 0);
+        }
+        // Every slider on the line of the move.
+        b.lines_through(out, &l, sq, add, along);
+    }
+
+    #[inline]
+    unsafe fn mutate(out: &mut MoveThreats, b: &BitBoard, old: Piece, new: Piece, sq: Square, toward: u64) {
+        let l = b.lines(sq);
+        // The first piece past the empty square `toward`: of the pieces `sq` sees, the
+        // one that has it on the way.
+        let mut first = 0u64;
+        if toward != 0 {
+            let mut ends = (l.bishop | l.rook) & b.occ;
+            while ends != 0 {
+                let e = pop_lsb(&mut ends);
+                if between_bb(sq, e) & toward != 0 {
+                    first = e.bb();
+                }
+            }
+        }
         if !is_king(old) {
-            b.focus(out, &l, old, sq, false);
+            b.focus(out, &l, old, sq, false, first);
         }
         if !is_king(new) {
-            b.focus(out, &l, new, sq, true);
+            b.focus(out, &l, new, sq, true, 0);
         }
     }
 }
 
 /// Record with bitboards: the reference every other backend is tested against.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) unsafe fn record_scalar(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-    record_with::<Scalar>(pos, delta, out)
+pub(crate) unsafe fn catch_up_scalar(pos: &Position, plies: &mut [Accumulator]) {
+    catch_up_with::<Scalar>(pos, plies)
 }
 
 // ============================================================
@@ -603,6 +666,65 @@ static SLIDES_TO_FOCUS: Lanes = {
 const KNIGHT_LANES: u64 = 0x0101_0101_0101_0101;
 const RAY_LANES: u64 = !KNIGHT_LANES;
 
+/// No direction: the two squares share no line, or are the same square.
+const NO_DIRECTION: u8 = 8;
+
+/// `DIRECTION_TO[a][b]`: the direction of the view around `a` whose ray holds `b`, or
+/// `NO_DIRECTION`.
+static DIRECTION_TO: [[u8; 64]; 64] = {
+    let mut table = [[NO_DIRECTION; 64]; 64];
+    let mut a = 0usize;
+    while a < 64 {
+        let mut d = 0usize;
+        while d < 8 {
+            let mut k = 1usize;
+            while k < 8 {
+                let b = RAY_VIEW[a].0[8 * d + k];
+                if b != OFF_BOARD {
+                    table[a][b as usize] = d as u8;
+                }
+                k += 1;
+            }
+            d += 1;
+        }
+        a += 1;
+    }
+    table
+};
+
+/// Per direction, the ray lanes of that direction; none for `NO_DIRECTION`.
+const TOWARD_LANES: [u64; 9] = {
+    let mut m = [0u64; 9];
+    let mut d = 0usize;
+    while d < 8 {
+        m[d] = 0xFE << (8 * d);
+        d += 1;
+    }
+    m
+};
+
+/// Per direction, the ray lanes of the line it lies on, both ways; none for
+/// `NO_DIRECTION`.
+const AXIS_LANES: [u64; 9] = {
+    let mut m = [0u64; 9];
+    let mut d = 0usize;
+    while d < 8 {
+        m[d] = TOWARD_LANES[d] | TOWARD_LANES[d ^ 4];
+        d += 1;
+    }
+    m
+};
+
+/// What a move from `from` to `to` leaves out of its views: the ray lanes of the line
+/// through both squares, the same around either, and those that look from `to` back to
+/// `from`.
+#[inline(always)]
+#[allow(dead_code)]
+fn view_skips(from: Square, to: Square) -> (u64, u64) {
+    let d = DIRECTION_TO[to.index()][from.index()] as usize;
+    (AXIS_LANES[d], TOWARD_LANES[d])
+}
+
 /// Per piece code, the lanes it attacks from the focus when they hold a first piece.
 static ATTACKED_FROM_FOCUS: [u64; 16] = {
     let mut diagonal = 0u64;
@@ -665,11 +787,13 @@ impl RayMasks {
     /// The line changes: `(sliders, behind)`, a slider lane and, in the facing half of
     /// the view, the lane of the first non-king piece behind the focus, for every line
     /// that has both. `behind` names its lanes with the halves swapped (lane `l` stands
-    /// for lane `l ^ 32`), so the two masks hold one bit in the same bytes.
+    /// for lane `l ^ 32`), so the two masks hold one bit in the same bytes. The lines
+    /// of `skip`, a mask that holds both ways of each, are left out.
     #[inline(always)]
-    fn lines(&self) -> (u64, u64) {
+    fn lines(&self, skip: u64) -> (u64, u64) {
+        debug_assert!(skip == skip.rotate_right(32));
         let behind = (self.first & !self.kings & RAY_LANES).rotate_right(32);
-        let both = ray_fill(behind) & ray_fill(self.sliders);
+        let both = ray_fill(behind) & ray_fill(self.sliders) & !skip;
         (self.sliders & both, behind & both)
     }
 }
@@ -681,18 +805,19 @@ const fn ray_fill(x: u64) -> u64 {
     t.wrapping_sub(t >> 7)
 }
 
-/// Record the attacks of `piece` on `focus` read off a view: the backend stored the
-/// permuted mailbox in `pieces`, and `squares` is the view's row of `RAY_VIEW`.
+/// Record the attacks of `piece` on `focus` read off a view, but for the lanes of
+/// `skip`: the backend stored the permuted mailbox in `pieces`, and `squares` is the
+/// view's row of `RAY_VIEW`.
 #[inline(always)]
-#[allow(dead_code)]
-fn view_focus(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, piece: Piece, focus: Square, add: bool) {
-    let mut t = m.attacked(piece);
+#[allow(dead_code, clippy::too_many_arguments)]
+fn view_focus(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, piece: Piece, focus: Square, add: bool, skip: u64) {
+    let mut t = m.attacked(piece) & !skip;
     while t != 0 {
         let l = t.trailing_zeros() as usize;
         t &= t - 1;
         out.push(add, entry(piece.0, focus.0, pieces[l], squares[l]));
     }
-    let mut a = m.attackers;
+    let mut a = m.attackers & !skip;
     while a != 0 {
         let l = a.trailing_zeros() as usize;
         a &= a - 1;
@@ -700,11 +825,12 @@ fn view_focus(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &
     }
 }
 
-/// Record the line changes read off a view, with the sign opposite to the change's.
+/// Record the line changes read off a view, with the sign opposite to the change's,
+/// but for the lines of `skip`.
 #[inline(always)]
 #[allow(dead_code)]
-fn view_lines(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, add: bool) {
-    let (mut s, mut v) = m.lines();
+fn view_lines(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, add: bool, skip: u64) {
+    let (mut s, mut v) = m.lines(skip);
     while s != 0 {
         let ls = s.trailing_zeros() as usize;
         let lv = v.trailing_zeros() as usize ^ 32;
@@ -714,25 +840,26 @@ fn view_lines(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &
     }
 }
 
-/// A change read off a view.
+/// A change read off a view, without the line changes of the lanes `along`.
 #[inline(always)]
-#[allow(dead_code)]
-fn view_change(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, piece: Piece, sq: Square, add: bool) {
+#[allow(dead_code, clippy::too_many_arguments)]
+fn view_change(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, piece: Piece, sq: Square, add: bool, along: u64) {
     if !is_king(piece) {
-        view_focus(out, pieces, squares, m, piece, sq, add);
+        view_focus(out, pieces, squares, m, piece, sq, add, 0);
     }
-    view_lines(out, pieces, squares, m, add);
+    view_lines(out, pieces, squares, m, add, along);
 }
 
-/// A turn read off a view.
+/// A turn read off a view, without the attacks between `old` and the first piece of
+/// the lanes `toward`.
 #[inline(always)]
-#[allow(dead_code)]
-fn view_mutate(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, old: Piece, new: Piece, sq: Square) {
+#[allow(dead_code, clippy::too_many_arguments)]
+fn view_mutate(out: &mut MoveThreats, pieces: &[u8; 64], squares: &[u8; 64], m: &RayMasks, old: Piece, new: Piece, sq: Square, toward: u64) {
     if !is_king(old) {
-        view_focus(out, pieces, squares, m, old, sq, false);
+        view_focus(out, pieces, squares, m, old, sq, false, toward);
     }
     if !is_king(new) {
-        view_focus(out, pieces, squares, m, new, sq, true);
+        view_focus(out, pieces, squares, m, new, sq, true, 0);
     }
 }
 
@@ -813,8 +940,8 @@ pub(crate) mod x86 {
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-    unsafe fn write_lines(out: &mut MoveThreats, v: &View512, add: bool) {
-        let (sliders, behind) = v.masks.lines();
+    unsafe fn write_lines(out: &mut MoveThreats, v: &View512, add: bool, skip: u64) {
+        let (sliders, behind) = v.masks.lines(skip);
         if sliders == 0 {
             return;
         }
@@ -838,6 +965,11 @@ pub(crate) mod x86 {
     impl RayBackend for Vbmi2 {
         type Board = __m512i;
 
+        #[inline(always)]
+        fn skips(from: Square, to: Square) -> (u64, u64) {
+            view_skips(from, to)
+        }
+
         #[inline]
         #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
         unsafe fn load(pos: &Position) -> __m512i {
@@ -852,31 +984,31 @@ pub(crate) mod x86 {
 
         #[inline]
         #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-        unsafe fn change(out: &mut MoveThreats, board: &__m512i, piece: Piece, sq: Square, add: bool) {
+        unsafe fn change(out: &mut MoveThreats, board: &__m512i, piece: Piece, sq: Square, add: bool, along: u64) {
             let v = view512(board, sq);
             if !is_king(piece) {
                 write_focus(out, &v, v.masks.attacked(piece), piece, sq, add, true);
                 write_focus(out, &v, v.masks.attackers, piece, sq, add, false);
             }
-            write_lines(out, &v, add);
+            write_lines(out, &v, add, along);
         }
 
         #[inline]
         #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-        unsafe fn mutate(out: &mut MoveThreats, board: &__m512i, old: Piece, new: Piece, sq: Square) {
+        unsafe fn mutate(out: &mut MoveThreats, board: &__m512i, old: Piece, new: Piece, sq: Square, toward: u64) {
             let v = view512(board, sq);
-            for (piece, add) in [(old, false), (new, true)] {
+            for (piece, add, keep) in [(old, false, !toward), (new, true, !0)] {
                 if !is_king(piece) {
-                    write_focus(out, &v, v.masks.attacked(piece), piece, sq, add, true);
-                    write_focus(out, &v, v.masks.attackers, piece, sq, add, false);
+                    write_focus(out, &v, v.masks.attacked(piece) & keep, piece, sq, add, true);
+                    write_focus(out, &v, v.masks.attackers & keep, piece, sq, add, false);
                 }
             }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-    pub(crate) unsafe fn record_vbmi2(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-        record_with::<Vbmi2>(pos, delta, out)
+    pub(crate) unsafe fn catch_up_vbmi2(pos: &Position, plies: &mut [Accumulator]) {
+        catch_up_with::<Vbmi2>(pos, plies)
     }
 
     // --- AVX2: the view in two registers, entries written lane by lane ---
@@ -947,6 +1079,11 @@ pub(crate) mod x86 {
     impl RayBackend for Avx2 {
         type Board = [__m256i; 2];
 
+        #[inline(always)]
+        fn skips(from: Square, to: Square) -> (u64, u64) {
+            view_skips(from, to)
+        }
+
         #[inline]
         #[target_feature(enable = "avx2")]
         unsafe fn load(pos: &Position) -> [__m256i; 2] {
@@ -967,24 +1104,24 @@ pub(crate) mod x86 {
 
         #[inline]
         #[target_feature(enable = "avx2")]
-        unsafe fn change(out: &mut MoveThreats, board: &[__m256i; 2], piece: Piece, sq: Square, add: bool) {
+        unsafe fn change(out: &mut MoveThreats, board: &[__m256i; 2], piece: Piece, sq: Square, add: bool, along: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view256(board, sq, &mut pieces);
-            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add);
+            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add, along);
         }
 
         #[inline]
         #[target_feature(enable = "avx2")]
-        unsafe fn mutate(out: &mut MoveThreats, board: &[__m256i; 2], old: Piece, new: Piece, sq: Square) {
+        unsafe fn mutate(out: &mut MoveThreats, board: &[__m256i; 2], old: Piece, new: Piece, sq: Square, toward: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view256(board, sq, &mut pieces);
-            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq);
+            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq, toward);
         }
     }
 
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn record_avx2(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-        record_with::<Avx2>(pos, delta, out)
+    pub(crate) unsafe fn catch_up_avx2(pos: &Position, plies: &mut [Accumulator]) {
+        catch_up_with::<Avx2>(pos, plies)
     }
 }
 
@@ -1053,6 +1190,11 @@ mod neon {
     impl RayBackend for Neon {
         type Board = uint8x16x4_t;
 
+        #[inline(always)]
+        fn skips(from: Square, to: Square) -> (u64, u64) {
+            view_skips(from, to)
+        }
+
         #[inline]
         unsafe fn load(pos: &Position) -> uint8x16x4_t {
             vld1q_u8_x4(pos.board.as_ptr().cast())
@@ -1070,22 +1212,22 @@ mod neon {
         }
 
         #[inline]
-        unsafe fn change(out: &mut MoveThreats, board: &uint8x16x4_t, piece: Piece, sq: Square, add: bool) {
+        unsafe fn change(out: &mut MoveThreats, board: &uint8x16x4_t, piece: Piece, sq: Square, add: bool, along: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view128(board, sq, &mut pieces);
-            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add);
+            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add, along);
         }
 
         #[inline]
-        unsafe fn mutate(out: &mut MoveThreats, board: &uint8x16x4_t, old: Piece, new: Piece, sq: Square) {
+        unsafe fn mutate(out: &mut MoveThreats, board: &uint8x16x4_t, old: Piece, new: Piece, sq: Square, toward: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view128(board, sq, &mut pieces);
-            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq);
+            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq, toward);
         }
     }
 
-    pub(super) unsafe fn record(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-        record_with::<Neon>(pos, delta, out)
+    pub(super) unsafe fn catch_up(pos: &Position, plies: &mut [Accumulator]) {
+        catch_up_with::<Neon>(pos, plies)
     }
 }
 
@@ -1157,6 +1299,11 @@ mod wasm {
     impl RayBackend for Simd128 {
         type Board = [v128; 4];
 
+        #[inline(always)]
+        fn skips(from: Square, to: Square) -> (u64, u64) {
+            view_skips(from, to)
+        }
+
         #[inline]
         unsafe fn load(pos: &Position) -> [v128; 4] {
             let p = pos.board.as_ptr().cast::<v128>();
@@ -1174,22 +1321,22 @@ mod wasm {
         }
 
         #[inline]
-        unsafe fn change(out: &mut MoveThreats, board: &[v128; 4], piece: Piece, sq: Square, add: bool) {
+        unsafe fn change(out: &mut MoveThreats, board: &[v128; 4], piece: Piece, sq: Square, add: bool, along: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view128(board, sq, &mut pieces);
-            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add);
+            view_change(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, piece, sq, add, along);
         }
 
         #[inline]
-        unsafe fn mutate(out: &mut MoveThreats, board: &[v128; 4], old: Piece, new: Piece, sq: Square) {
+        unsafe fn mutate(out: &mut MoveThreats, board: &[v128; 4], old: Piece, new: Piece, sq: Square, toward: u64) {
             let mut pieces = Lanes([0; 64]);
             let m = view128(board, sq, &mut pieces);
-            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq);
+            view_mutate(out, &pieces.0, &RAY_VIEW[sq.index()].0, &m, old, new, sq, toward);
         }
     }
 
-    pub(super) unsafe fn record(pos: &Position, delta: &AccDelta, out: &mut MoveThreats) {
-        record_with::<Simd128>(pos, delta, out)
+    pub(super) unsafe fn catch_up(pos: &Position, plies: &mut [Accumulator]) {
+        catch_up_with::<Simd128>(pos, plies)
     }
 }
 
@@ -1206,28 +1353,28 @@ mod tests {
     use crate::movegen::generate_legal_moves;
     use crate::types::{ArrayBuf, MAX_MOVES, Move};
 
-    type Recorder = unsafe fn(&Position, &AccDelta, &mut MoveThreats);
+    type Recorder = unsafe fn(&Position, &mut [Accumulator]);
 
     /// Every backend this machine can run, the bitboards first.
     fn backends() -> Vec<(&'static str, Recorder)> {
-        let mut v: Vec<(&'static str, Recorder)> = vec![("scalar", record_scalar)];
+        let mut v: Vec<(&'static str, Recorder)> = vec![("scalar", catch_up_scalar)];
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
-                v.push(("avx2", x86::record_avx2));
+                v.push(("avx2", x86::catch_up_avx2));
             }
             if std::arch::is_x86_feature_detected!("avx512f")
                 && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vbmi")
                 && std::arch::is_x86_feature_detected!("avx512vbmi2")
             {
-                v.push(("vbmi2", x86::record_vbmi2));
+                v.push(("vbmi2", x86::catch_up_vbmi2));
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        v.push(("neon", neon::record));
+        v.push(("neon", neon::catch_up));
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        v.push(("simd128", wasm::record));
+        v.push(("simd128", wasm::catch_up));
         v
     }
 
@@ -1242,7 +1389,6 @@ mod tests {
             } else {
                 pos.piece_on(mv.to_sq())
             },
-            old_occ: pos.occupied(),
             queen_flip: [false; 2],
         }
     }
@@ -1283,11 +1429,22 @@ mod tests {
         v
     }
 
-    /// One move checked on every backend: the record is the exact difference of the
-    /// attack sets, the bookkeeping matches the board after the move, and every backend
-    /// records the same entries as the bitboards.
+    fn pawns_of(pos: &Position) -> [u64; 2] {
+        [pos.pieces[Piece::WHITE_PAWN.index()], pos.pieces[Piece::BLACK_PAWN.index()]]
+    }
+
+    /// One ply of the stack, holding the move `mv` played on `pos`.
+    fn ply_of(pos: &Position, mv: Move) -> Accumulator {
+        let mut acc = Accumulator::new();
+        acc.delta = delta_of(pos, mv);
+        acc
+    }
+
+    /// One move checked on every backend, recorded from the board after it: the record
+    /// is the exact difference of the attack sets with no entry recorded both ways, the
+    /// pawns are those of the two boards, and every backend records the same entries
+    /// as the bitboards.
     fn check_move(pos: &Position, mv: Move, backends: &[(&'static str, Recorder)]) {
-        let delta = delta_of(pos, mv);
         let before = all_attacks(pos);
         let mut next = pos.clone();
         next.make_move(mv);
@@ -1296,8 +1453,9 @@ mod tests {
 
         let mut reference: Option<(Vec<u32>, Vec<u32>)> = None;
         for &(name, f) in backends {
-            let mut rec = MoveThreats::new();
-            unsafe { f(pos, &delta, &mut rec) };
+            let mut ply = ply_of(pos, mv);
+            unsafe { f(&next, std::slice::from_mut(&mut ply)) };
+            let rec = &ply.moved;
             let mut net = before.clone();
             for &e in rec.adds() {
                 *net.entry(e).or_insert(0) += 1;
@@ -1307,16 +1465,21 @@ mod tests {
             }
             net.retain(|_, c| *c != 0);
             assert_eq!(net, after, "{name}: {mv:?} on {}", pos.to_fen());
-            assert_eq!(
-                rec.pawns_after,
-                [next.pieces[Piece::WHITE_PAWN.index()], next.pieces[Piece::BLACK_PAWN.index()]],
-                "{name}: pawns after {mv:?}"
-            );
-            assert_eq!(
-                rec.king_sq,
-                [next.king_sq(Color::White), next.king_sq(Color::Black)],
-                "{name}: kings after {mv:?}"
-            );
+            // No half of a move takes back what the other recorded. En passant and
+            // castling keep such pairs: they record every change of their squares.
+            if !matches!(mv.move_type(), MT_EN_PASSANT | MT_CASTLING) {
+                let subs = sorted(rec.subs());
+                for e in rec.adds() {
+                    assert!(
+                        subs.binary_search(e).is_err(),
+                        "{name}: {mv:?} on {} records {:?} both ways",
+                        pos.to_fen(),
+                        decode(*e)
+                    );
+                }
+            }
+            assert_eq!(rec.pawns_before, pawns_of(pos), "{name}: pawns before {mv:?}");
+            assert_eq!(rec.pawns_after, pawns_of(&next), "{name}: pawns after {mv:?}");
             let lists = (sorted(rec.adds()), sorted(rec.subs()));
             match &reference {
                 None => reference = Some(lists),
@@ -1373,6 +1536,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Several pending moves, null moves among them, recorded in one call from the
+    /// last board: every ply gets the record it gets when recorded alone.
+    #[test]
+    fn a_run_of_pending_moves_is_recorded_from_the_last_board() {
+        let backends = backends();
+        let scalar = backends[0].1;
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut runs, mut nulls) = (0usize, 0usize);
+        for start in fens {
+            for _ in 0..40 {
+                let mut pos = Position::from_fen(start).unwrap();
+                'game: for _ in 0..40 {
+                    // A run of one to six plies from `pos`, each alone first.
+                    let len = 1 + (next_random() % 6) as usize;
+                    let mut plies: Vec<Accumulator> = Vec::new();
+                    let mut alone: Vec<Option<(Vec<u32>, Vec<u32>, [u64; 2], [u64; 2])>> = Vec::new();
+                    for _ in 0..len {
+                        if pos.checkers == 0 && next_random() % 5 == 0 {
+                            pos.make_null_move();
+                            plies.push(Accumulator::new());
+                            alone.push(None);
+                            nulls += 1;
+                            continue;
+                        }
+                        let moves = legal_moves(&pos);
+                        if moves.is_empty() {
+                            break 'game;
+                        }
+                        let mv = moves[(next_random() % moves.len() as u64) as usize];
+                        let mut ply = ply_of(&pos, mv);
+                        plies.push(ply_of(&pos, mv));
+                        pos.make_move(mv);
+                        unsafe { scalar(&pos, std::slice::from_mut(&mut ply)) };
+                        let rec = &ply.moved;
+                        alone.push(Some((
+                            sorted(rec.adds()),
+                            sorted(rec.subs()),
+                            rec.pawns_before,
+                            rec.pawns_after,
+                        )));
+                    }
+                    for &(name, f) in &backends {
+                        let mut run = plies.clone();
+                        unsafe { f(&pos, &mut run) };
+                        for (ply, want) in run.iter().zip(&alone) {
+                            let Some(want) = want else { continue };
+                            let rec = &ply.moved;
+                            let got = (sorted(rec.adds()), sorted(rec.subs()), rec.pawns_before, rec.pawns_after);
+                            assert_eq!(&got, want, "{name}: a run of {len} plies ending on {}", pos.to_fen());
+                        }
+                    }
+                    runs += 1;
+                }
+            }
+        }
+        assert!(runs > 1000 && nulls > 500, "{runs} runs, {nulls} null moves");
     }
 
     #[test]

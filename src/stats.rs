@@ -257,6 +257,8 @@ define_stats! {
     nmp_verif_runs: u64;
     /// ProbCut by depth: tried = move loop entered, cut = returned.
     probcut: TechDepth;
+    /// Small ProbCut by depth: tried = a TT lower bound deep enough, cut = returned.
+    small_probcut: TechDepth;
     /// IIR depth reductions applied.
     iir_applied: u64;
     /// Child evaluation of the best quiets: [nodes, children evaluated, skipped for a
@@ -496,6 +498,7 @@ impl SearchStats {
         let _ = writeln!(out, "{}", tech("razor", &self.razor));
         let _ = writeln!(out, "{}", tech("nmp", &self.nmp));
         let _ = writeln!(out, "{}", tech("probcut", &self.probcut));
+        let _ = writeln!(out, "{}", tech("smallpc", &self.small_probcut));
         let _ = writeln!(
             out,
             "nmp verif    {}  iir {}  hindsight +{} -{}",

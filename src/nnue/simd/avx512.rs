@@ -101,6 +101,20 @@ pub unsafe fn widen_i8(a: *const i8) -> [__m512i; 2] {
     ]
 }
 
+/// Two i8 rows, the first minus the second, in the order of [`widen_i8_pair`]:
+/// see the AVX2 form.
+#[inline(always)]
+pub unsafe fn widen_i8_diff(a: *const i8, b: *const i8) -> [__m512i; 2] {
+    let bias = _mm512_set1_epi8(-128);
+    let signs = _mm512_set1_epi16(-255); // the bytes (+1, -1)
+    let wa = _mm512_xor_si512(_mm512_loadu_si512(a as *const __m512i), bias);
+    let wb = _mm512_xor_si512(_mm512_loadu_si512(b as *const __m512i), bias);
+    [
+        _mm512_maddubs_epi16(_mm512_unpacklo_epi8(wa, wb), signs),
+        _mm512_maddubs_epi16(_mm512_unpackhi_epi8(wa, wb), signs),
+    ]
+}
+
 /// Multiply pairs of adjacent i16 and accumulate into i32.
 /// `result[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1]`
 #[inline(always)]

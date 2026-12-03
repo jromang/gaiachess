@@ -3,7 +3,7 @@
 //! Runs a deterministic single-threaded fixed-depth search on one position and
 //! exports search statistics (JSON) and, with the `tree` feature, the full
 //! search tree in the GTREE binary format for offline analysis by
-//! `tools/treescope/`.
+//! `gaia treescope` (tools/gaiatools/src/gaiatools/treescope/).
 
 use std::sync::atomic::Ordering;
 

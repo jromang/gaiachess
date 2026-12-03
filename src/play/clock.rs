@@ -6,7 +6,8 @@
 
 use crate::time::Instant;
 
-use super::lang::Key;
+#[cfg(feature = "gui-core")]
+use crate::gui::lang::Key;
 use crate::types::Color;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,6 +40,7 @@ impl TimeControl {
         TimeControl::Unlimited,
     ];
 
+    #[cfg(feature = "gui-core")]
     pub fn label(self) -> Label {
         match self {
             TimeControl::Fischer { base_s: 60, .. } => Label::Figures("1+1"),
@@ -56,6 +58,7 @@ impl TimeControl {
 /// A cadence written in figures says the same thing in every language and is left
 /// alone; the two choices that are words are not, and are looked up like the rest of
 /// the interface.
+#[cfg(feature = "gui-core")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Label {
     Figures(&'static str),
@@ -115,6 +118,14 @@ impl Clocks {
         if let TimeControl::Fischer { inc_s, .. } = self.control {
             self.left[mover as usize] += inc_s as f64 * 1000.0;
         }
+    }
+
+    /// Sets the time left on both clocks: a game taken up again where it was left.
+    pub fn set_remaining_ms(&mut self, white: u64, black: u64) {
+        if self.enabled() {
+            self.left = [white as f64, black as f64];
+        }
+        self.last = None;
     }
 
     /// Milliseconds left, for handing the engine a budget.

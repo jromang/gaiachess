@@ -26,10 +26,10 @@ use std::sync::OnceLock;
 
 use crate::movegen;
 use crate::nnue::L1_SIZE;
-use crate::nnue::accumulator::AccDelta;
+use crate::nnue::accumulator::Accumulator;
 use crate::nnue::forward;
 use crate::nnue::kernels::{self, k_avx2, k_avx512, k_avxvnni, k_scalar, k_vnni512, threat512};
-use crate::nnue::move_threats::{self, MoveThreats};
+use crate::nnue::move_threats;
 use crate::nnue::network::{Aligned, NNUEParams, PermKind};
 use crate::position::Position;
 use crate::types::{ArrayBuf, Color, MAX_MOVES, ScoredMove};
@@ -156,7 +156,7 @@ pub struct CpuDispatch {
     pub find_nnz: unsafe fn(&Aligned<[u8; L1_SIZE]>, *mut u16) -> usize,
     pub threat_batch: unsafe fn(*const i16, *mut i16, *const crate::nnue::network::ThreatRow, &[u32], &[u32]),
     pub combined_batch: crate::nnue::kernels::CombinedBatchFn,
-    pub(crate) move_threats: unsafe fn(&Position, &AccDelta, &mut MoveThreats),
+    pub(crate) move_threats: unsafe fn(&Position, &mut [Accumulator]),
     pub(crate) generate_quiets: unsafe fn(&Position, &mut ArrayBuf<ScoredMove, MAX_MOVES>) -> usize,
     pub tier: SimdTier,
     pub nnz: NnzKind,
@@ -542,10 +542,10 @@ fn resolve() -> CpuDispatch {
     };
     let move_threats = match threats {
         MoveThreatsKind::Vbmi2View => {
-            move_threats::x86::record_vbmi2 as unsafe fn(&Position, &AccDelta, &mut MoveThreats)
+            move_threats::x86::catch_up_vbmi2 as unsafe fn(&Position, &mut [Accumulator])
         }
-        MoveThreatsKind::Avx2View => move_threats::x86::record_avx2,
-        MoveThreatsKind::Bitboards => move_threats::record_scalar,
+        MoveThreatsKind::Avx2View => move_threats::x86::catch_up_avx2,
+        MoveThreatsKind::Bitboards => move_threats::catch_up_scalar,
     };
     let generate_quiets = match movelist {
         MoveListKind::Compress => {

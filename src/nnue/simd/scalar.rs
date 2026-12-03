@@ -83,6 +83,12 @@ pub unsafe fn widen_i8(a: *const i8) -> [i16; 2] {
     [*a as i16, *a.add(1) as i16]
 }
 
+/// Two lanes of two i8 rows, the first minus the second (cannot overflow i16).
+#[inline(always)]
+pub unsafe fn widen_i8_diff(a: *const i8, b: *const i8) -> [i16; 2] {
+    [*a as i16 - *b as i16, *a.add(1) as i16 - *b.add(1) as i16]
+}
+
 /// Multiply two i16 values and return their product as i32.
 /// Scalar equivalent of SIMD madd_i16 (1 lane = 1 pair).
 #[inline(always)]

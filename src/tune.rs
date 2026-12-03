@@ -2,7 +2,8 @@
 //!
 //! Provides the `tunable!` and `fixed!` macros for search parameters:
 //! - `tunable!`: parameters exported to SPSA tuners (CSV/JSON/UCI options)
-//! - `fixed!`: same getters, settable via UCI `setoption`, but excluded from tuner export
+//! - `fixed!`: same getters, declared and settable as UCI options, but excluded from
+//!   tuner export (switches, and values a tuner cannot walk to from their default)
 //!
 //! Both modes:
 //! - **Without `spsa` feature**: `const fn` getters (zero overhead, compiler inlines)
@@ -161,15 +162,27 @@ macro_rules! fixed {
                 _ => false,
             }
         }
+
+        /// Print the fixed parameters as UCI `option` lines: a match runner only
+        /// sets the options an engine declares, and a probe sets these by hand.
+        pub fn print_uci_options_fixed() {
+            $(
+                println!(
+                    "option name {} type spin default {} min {} max {}",
+                    stringify!($name), $default, $min, $max,
+                );
+            )*
+        }
     };
 }
 
 // ─── Parameter declarations ─────────────────────────────────────────────────
 // tunable! = exported to SPSA tuners
-// fixed!   = locked, not exported (MOVE_OVERHEAD is its own atomic, outside both blocks)
+// fixed!   = declared as UCI options, not exported to tuners (MOVE_OVERHEAD is its own
+//            atomic, outside both blocks)
 
 tunable! {
-    // === Aspiration windows (5) ===
+    // === Aspiration windows (6) ===
     /// Initial aspiration window half-width (search units).
     ASP_INITIAL_DELTA = 19, 5, 40, 2;
     /// Minimum depth to enable aspiration windows.
@@ -180,8 +193,11 @@ tunable! {
     ASP_FALLBACK_DELTA = 306, 200, 1000, 50;
     /// Widening divisor: `delta += delta / X`.
     ASP_WIDEN_DIV = 5, 2, 10, 1;
+    /// After a fail low, where beta lands between the old bounds, in 1024ths of
+    /// the way up from alpha: 512 is the midpoint, 0 brings beta down to alpha.
+    ASP_FAIL_LOW_BETA = 512, 0, 1024, 64;
 
-    // === Reverse futility pruning (3) ===
+    // === Reverse futility pruning (6) ===
     /// Maximum depth for reverse futility pruning.
     RFP_MAX_DEPTH = 13, 4, 20, 1;
     /// RFP margin per ply (search units).
@@ -190,6 +206,11 @@ tunable! {
     RFP_MIN = 24, 0, 100, 5;
     /// RFP ttHit multiplier: reduce the RFP margin multiplier when there is no TT hit.
     RFP_NO_TT_DISCOUNT = 27, 10, 40, 2;
+    /// Plies taken off the RFP depth when the node is improving, in 1024ths.
+    RFP_IMPROVING_MUL = 1024, 0, 3072, 128;
+    /// Share of beta in the score an RFP cut returns, in 1024ths; the eval has
+    /// the rest. 1024 returns beta, 0 the eval.
+    RFP_RETURN_BETA = 512, 0, 1024, 64;
 
     // === Razoring (3) ===
     /// Razoring base margin (search units).
@@ -215,17 +236,21 @@ tunable! {
     /// Reduction-signal threshold for the second ply cut in full-depth search.
     EMR_R_TWO = 5529, 3000, 10000, 200;
 
-    // === Futility pruning (3) ===
+    // === Futility pruning (4) ===
     /// Maximum depth to apply futility pruning.
     FP_MAX_DEPTH = 11, 4, 16, 1;
     /// Futility pruning margin per depth (search units).
     FP_COEFF = 110, 30, 200, 10;
     /// Futility pruning base margin subtracted (search units).
     FP_BASE = 107, 30, 300, 15;
+    /// Futility margin: history term, `X * combined_history / 1024`.
+    FP_HIST_MUL = 55, 0, 150, 6;
 
-    // === Bad-noisy futility pruning (4) ===
+    // === Bad-noisy futility pruning (5) ===
     /// Apply BNFP while lmr_depth in 1024ths of a ply is at most X (~8.9 ply).
     BNFP_DEPTH_LIMIT = 9487, 1024, 16384, 256;
+    /// Bad-noisy futility pruning is off once |alpha| reaches this (search units).
+    BNFP_ALPHA_MAX = 2000, 512, 8192, 128;
     /// BNFP base margin added to static eval (search units).
     BNFP_BASE = 139, 0, 400, 16;
     /// BNFP margin per 1024ths of lmr_depth.
@@ -233,14 +258,14 @@ tunable! {
     /// BNFP captured-piece term: `value * X / 1024`.
     BNFP_CAPTURED = 1089, 256, 2048, 64;
 
-    // === History pruning (1) ===
+    // === History pruning (2) ===
     /// History pruning margin: prune quiets with
     /// `history < (X + HIST_PRUNE_DEPTH * depth / 1024) * (depth + improving - 1)`.
     HIST_PRUNE_MARGIN = -2213, -10000, -1000, 500;
     /// History pruning depth gradient: `HIST_PRUNE_MARGIN + X * depth / 1024`.
     HIST_PRUNE_DEPTH = 3486, -5000, 5000, 500;
 
-    // === Opponent worsening + hindsight (5) ===
+    // === Opponent worsening + hindsight (6) ===
     /// Opponent worsening threshold: static_eval + prev_eval > X.
     OW_THRESHOLD = 20, -50, 100, 5;
     /// RFP bonus when opponent position is worsening (search units).
@@ -251,8 +276,10 @@ tunable! {
     HINDSIGHT_DEC_MIN_R = 1, 1, 4, 1;
     /// Eval sum threshold for hindsight depth--.
     HINDSIGHT_DEC_THRESHOLD = 104, 0, 300, 15;
+    /// Minimum depth for hindsight depth--. At 2 the depth stays positive.
+    HINDSIGHT_DEC_MIN_DEPTH = 2, 2, 8, 1;
 
-    // === Static history (eval change bonus) (3) ===
+    // === Static history (eval change bonus) (4) ===
     /// Static history factor: X * -(eval + prev_eval) / 128.
     STATIC_HIST_FACTOR = 896, 200, 2000, 50;
     /// Static history minimum clamp.
@@ -263,28 +290,61 @@ tunable! {
     /// non-promotion previous move, no TT hit).
     STATIC_PAWN_HIST_MUL = 1412, 0, 3000, 120;
 
-    // === Late move pruning (2) ===
+    // === Late move pruning (4) ===
     /// Base in LMP threshold: `(d^2 + base) / (2 - improving)`.
     LMP_BASE = 15, 1, 20, 1;
     /// History term of the LMP threshold, in 1/1024 move: `+ X * history / 1024` (quiets),
     /// the threshold then rounded to the nearest move.
     LMP_HIST_MUL = 40, 0, 150, 6;
+    /// LMP threshold of a node that is not improving, in 1024ths of `d^2 + base`
+    /// (512 halves it).
+    LMP_NOT_IMPROVING_MUL = 512, 256, 1024, 32;
+    /// LMP threshold of an improving node, in 1024ths of `d^2 + base`.
+    LMP_IMPROVING_MUL = 1024, 512, 2048, 64;
 
-    // === Singular extensions (5) ===
+    // === Singular extensions (18) ===
     /// Minimum depth to attempt singular extension.
     SE_MIN_DEPTH = 5, 3, 10, 1;
     /// TT depth margin for SE: `tt_depth >= depth - X`.
     SE_TT_DEPTH_MARGIN = 3, 1, 8, 1;
-    /// Double extension margin below singular_beta (search units).
-    SE_DOUBLE_MARGIN = 18, 1, 60, 3;
+    /// Depth of the singular search, in 1024ths of the node's depth:
+    /// `(SE_DEPTH_MUL * depth - SE_DEPTH_SUB) / 1024` (512 and 512: `(depth - 1) / 2`).
+    SE_DEPTH_MUL = 512, 256, 768, 16;
+    /// Taken off the singular search depth, in 1024ths of a ply (see `SE_DEPTH_MUL`).
+    SE_DEPTH_SUB = 512, 0, 2048, 64;
+    /// Singular margin per ply of depth, in 1/128: `singular_beta = tt_score - X * depth / 128`.
+    SE_BETA_DEPTH = 128, 64, 256, 8;
+    /// No singular search beyond this many times the root depth, in 1024ths
+    /// (2048: twice the root depth).
+    SE_PLY_LIMIT = 2048, 1024, 8192, 128;
+    /// Plies taken off a TT move that is not singular while the TT score beats
+    /// beta; one less in a PV node, never below zero.
+    SE_NEG_EXT_TT = 3, 0, 4, 1;
+    /// Plies taken off a TT move that is not singular at an expected cut node.
+    SE_NEG_EXT_CUT = 2, 0, 4, 1;
+    /// Double extension margin below singular_beta (search units). The singular
+    /// search has already failed below singular_beta: at zero or less, every
+    /// singular move the other terms leave alone is extended twice.
+    SE_DOUBLE_MARGIN = 18, -256, 60, 3;
     /// Double extension depth gradient: `SE_DOUBLE_MARGIN + X * depth / 1024`.
     SE_DOUBLE_DEPTH = -49, -120, 60, 5;
-    /// Triple extension margin below singular_beta (search units).
-    SE_TRIPLE_MARGIN = 96, 30, 300, 15;
+    /// Added to the double extension margin when the TT move is quiet. Zero keeps
+    /// one margin for quiet moves and captures.
+    SE_DOUBLE_QUIET = 0, -256, 128, 8;
+    /// Triple extension margin below singular_beta (search units); it may go
+    /// negative like the double one.
+    SE_TRIPLE_MARGIN = 96, -256, 300, 15;
     /// Triple extension depth gradient: `SE_TRIPLE_MARGIN + X * depth / 1024`.
     SE_TRIPLE_DEPTH = 145, -200, 400, 20;
-    /// Max cumulative double+ extensions along a path.
-    SE_MAX_DOUBLE_EXT = 9, 2, 12, 1;
+    /// Added to the triple extension margin when the TT move is quiet. Zero keeps
+    /// one margin for quiet moves and captures.
+    SE_TRIPLE_QUIET = 0, -320, 128, 8;
+    /// Added to the triple extension margin in a node that is or was on the PV.
+    /// Zero keeps one margin for both.
+    SE_TRIPLE_TTPV = 0, -64, 256, 8;
+    /// Max cumulative double+ extensions along a path. A path is shorter than
+    /// 128 plies: at 128 the cap never binds.
+    SE_MAX_DOUBLE_EXT = 9, 2, 128, 1;
     /// Extra depth-proportional SE margin on ex-PV nodes (tt_pv && !PV).
     /// Wider singular-extension margin where the node was once on the PV.
     /// Units: 1/128 of depth (128 = one extra depth).
@@ -308,7 +368,7 @@ tunable! {
     /// Fifty-move rule scaling denominator.
     FIFTY_MOVE_SCALE = 232, 100, 500, 20;
 
-    // === Null move pruning (5) ===
+    // === Null move pruning (9) ===
     /// Minimum depth for null move pruning.
     NMP_MIN_DEPTH = 4, 2, 8, 1;
     /// Base null move reduction.
@@ -333,19 +393,38 @@ tunable! {
     NMP_MARGIN_DEPTH = 4, 0, 60, 4;
     NMP_MARGIN_IMPROVING = 14, 0, 200, 15;
 
-    // === ProbCut (3) ===
+    // === ProbCut (8) ===
     /// Minimum depth for ProbCut pruning.
-    PROBCUT_MIN_DEPTH = 8, 3, 10, 1;
+    PROBCUT_MIN_DEPTH = 3, 3, 10, 1;
     /// ProbCut beta margin (search units above beta). The references sit around a
     /// pawn or more; at 170 a rook-for-knight sacrifice was cut on the strength
     /// of the recapture alone, the follow-up never searched.
-    PROBCUT_MARGIN = 208, 100, 500, 20;
+    PROBCUT_MARGIN = 288, 100, 500, 20;
     /// ProbCut shallow search depth reduction. The references verify at depth
     /// minus 3 to 5; at 6 the verification search is too shallow to see the
     /// threat that follows a sacrifice.
-    PROBCUT_REDUCTION = 4, 1, 6, 1;
+    PROBCUT_REDUCTION = 3, 1, 6, 1;
+    /// Extra plies taken off the ProbCut confirmation search when the node is
+    /// improving: the static eval is rising, so a capture that holds in
+    /// quiescence needs less proof. Zero keeps one depth for both cases.
+    PROBCUT_IMPROVING_RED = 2, 0, 3, 1;
+    /// Search units taken off the ProbCut bound when the node is improving.
+    /// Zero keeps one bound for both cases.
+    PROBCUT_IMPROVING_MARGIN = 79, 0, 128, 8;
+    /// Share (in 1024ths) of the gap between the ProbCut bound and beta taken
+    /// off the score a cut returns: the reduced search proved the bound at a
+    /// lower depth, not that much above beta at this one. Zero returns the
+    /// score as found; the TT keeps the score as found either way.
+    PROBCUT_RETURN_SUB = 1024, 0, 1024, 64;
+    /// Small ProbCut: a TT lower bound at least this far above beta, from a
+    /// search at most `SMALL_PROBCUT_DEPTH_GAP` plies shallower, cuts the node
+    /// before any move is tried, in check and in PV nodes too. Zero turns it off.
+    SMALL_PROBCUT_MARGIN = 481, 0, 800, 32;
+    /// Small ProbCut: how many plies shallower than the node the search behind
+    /// the TT lower bound may be.
+    SMALL_PROBCUT_DEPTH_GAP = 4, 1, 8, 1;
 
-    // === LMR centipawn system (18) ===
+    // === LMR centipawn system (23) ===
     // Defaults below come from an SPSA retune of the LMR family around the
     // smooth log-log term (1115 iterations x 400 games, TC 2+0.02).
     /// Base LMR: `X * LMR_LN[move_count] * LMR_LN[depth] / 1024`.
@@ -396,6 +475,14 @@ tunable! {
     LMR_OVEREXT_THRESHOLD = -3985, -6144, -1024, 256;
     /// Max move_count allowed for LMR overextension.
     LMR_OVEREXT_MAX_MC = 6, 1, 8, 1;
+    /// Minimum depth of a reduced search. Below 2 the reduced depth could not
+    /// stay under the full one.
+    LMR_MIN_DEPTH = 2, 2, 6, 1;
+    /// Moves searched at full depth before any reduction: `move_count > X`.
+    LMR_MIN_MOVE_COUNT = 1, 1, 4, 1;
+    /// Added to the reduction, in 1024ths of a ply, before it is cut down to whole
+    /// plies: 0 truncates, 512 rounds to the nearest ply.
+    LMR_ROUND = 0, 0, 1023, 64;
     /// LMR recapture bonus: reduce less for noisy recaptures (plies in units of 1/1024).
     RECAPTURE_LMR_BONUS = 964, 256, 1536, 32;
 
@@ -526,7 +613,7 @@ tunable! {
     /// Shallower base: `score < best_score + X + reduced_depth`.
     SHALLOWER_BASE = 15, 0, 60, 3;
 
-    // === Qsearch pruning (3) ===
+    // === Qsearch pruning (4) ===
     /// Qsearch futility margin: captures with SEE < 1 are pruned when `stand_pat + X <= alpha`.
     QS_FUTILITY_BASE = 358, 50, 500, 25;
     /// Qsearch SEE pruning threshold (centipawns, negative).
@@ -537,9 +624,11 @@ tunable! {
     /// Non-PV qsearch move count limit.
     QS_MOVE_COUNT_LIMIT = 3, 2, 10, 1;
 
-    // === IIR (1) ===
-    /// IIR depth threshold: `depth >= X + 2 * cut_node`.
+    // === IIR (2) ===
+    /// IIR depth threshold: `depth >= X + IIR_CUTNODE_DEPTH * cut_node`.
     IIR_DEPTH = 4, 1, 6, 1;
+    /// Extra depth an expected cut node needs before IIR.
+    IIR_CUTNODE_DEPTH = 2, 0, 6, 1;
 
     // === Transposition table cutoff (1) ===
     /// Up to this depth a fail-high is taken from the table only at an expected
@@ -548,7 +637,19 @@ tunable! {
     /// measurable, hence the zero; the range stops there.
     TT_CUT_GUARD_DEPTH = 1, 0, 12, 1;
 
-    // === History bonus/malus (6) ===
+    // === Transposition table replacement (3) ===
+    /// Plies of depth one search of age costs an entry when a write picks which
+    /// entry of a full cluster to replace.
+    TT_AGE_WEIGHT = 6, 0, 16, 1;
+    /// A write on the position an entry already holds replaces its data when
+    /// `depth + TT_REPLACE_PV_BONUS * pv > stored_depth - TT_REPLACE_OFFSET`
+    /// (an exact score and an entry of an earlier search always are).
+    TT_REPLACE_PV_BONUS = 2, 0, 8, 1;
+    /// Plies a write may be shallower than the entry it replaces (see
+    /// `TT_REPLACE_PV_BONUS`).
+    TT_REPLACE_OFFSET = 4, 0, 12, 1;
+
+    // === History bonus/malus (10) ===
     /// History bonus: `X * depth + offset`.
     STAT_BONUS_MUL = 149, 50, 400, 15;
     /// History bonus offset: `mul * depth + X`.
@@ -561,6 +662,15 @@ tunable! {
     STAT_MALUS_SUB = 56, -50, 100, 8;
     /// History malus max: `.min(X)`.
     STAT_MALUS_MAX = 435, 200, 2500, 100;
+    /// Share of the history bonus the continuation history one ply back
+    /// receives, in 1024ths.
+    CONTHIST_BONUS_PLY1 = 1024, 0, 2048, 64;
+    /// Share for the continuation history two plies back, in 1024ths.
+    CONTHIST_BONUS_PLY2 = 1024, 0, 2048, 64;
+    /// Share for the continuation history four plies back, in 1024ths.
+    CONTHIST_BONUS_PLY4 = 512, 0, 2048, 64;
+    /// Share for the continuation history six plies back, in 1024ths.
+    CONTHIST_BONUS_PLY6 = 512, 0, 2048, 64;
 
     // === History table bounds (4) ===
     // Each move-ordering table saturates at its own bound under the gravity update.
@@ -572,6 +682,18 @@ tunable! {
     HIST_MAX_CONT = 7177, 2048, 32000, 1024;
     /// Pawn history bound.
     HIST_MAX_PAWN = 8528, 2048, 32000, 512;
+
+    // === History start values (4) ===
+    /// Value every entry of the butterfly history holds after a clear: what a move
+    /// never tried is taken to be worth. Within the smallest bound of the table.
+    HIST_FILL_MAIN = 0, -1024, 1024, 64;
+    /// Start value of the capture history.
+    HIST_FILL_CAPTURE = 0, -2048, 1024, 128;
+    /// Start value of the continuation history. The subtable of a stack entry that
+    /// has no move stays at zero.
+    HIST_FILL_CONT = 0, -2048, 1024, 128;
+    /// Start value of the pawn history.
+    HIST_FILL_PAWN = 0, -2048, 1024, 128;
 
     // === Non-PV best-move history bonus scaled by move count ===
     /// Divisor scaling the bonus by the number of moves tried at non-PV nodes.
@@ -589,7 +711,7 @@ tunable! {
     /// continuation score: `val += bonus - sum * |bonus| / X`.
     CONT_GRAVITY = 12975, 4096, 65536, 1024;
 
-    // === Move ordering (24) ===
+    // === Move ordering (33) ===
     /// MVV multiplier in capture scoring: `PIECE_VALUE[victim] * X`.
     MVV_MULTIPLIER = 10, 1, 64, 4;
     /// Good/bad capture split: base SEE threshold (centipawns, negative).
@@ -598,6 +720,8 @@ tunable! {
     GOOD_CAP_HIST_DIV = 27, 8, 96, 4;
     /// Movepicker bonus for quiet moves that give direct check.
     MOVEPICK_CHECK_BONUS = 11523, 4000, 20000, 1000;
+    /// Quiets scored below `-X * depth` are left unsorted behind the others.
+    QUIET_SORT_LIMIT = 3500, 1000, 8000, 250;
     /// Movepicker score bonus for the first killer among the quiets.
     MOVEPICK_KILLER1_BONUS = 11996, 0, 24000, 1000;
     /// Movepicker score bonus for the second killer among the quiets.
@@ -654,19 +778,9 @@ tunable! {
     CHILD_EVAL_COUNT = 64, 1, 64, 1;
     /// Child evaluation: multiplier of the child term (score units per eval unit).
     CHILD_EVAL_MUL = 198, 0, 512, 16;
-    /// Child evaluation, variant: 1 = term relative to the node's raw eval (the
-    /// evaluated quiets do not move as a block against the others).
-    CHILD_EVAL_CENTER = 1, 0, 1, 1;
-    /// Child evaluation, variant: 1 = store the child eval in the TT (eval-only entry).
-    CHILD_EVAL_STORE = 1, 0, 1, 1;
-    /// Child evaluation, variant: 1 = the child's value is a null-window quiescence
-    /// search at the node's beta instead of its static evaluation.
-    CHILD_EVAL_QS = 0, 0, 1, 1;
     /// Child evaluation, quiescence variant: bonus for a quiet whose child fails low
     /// at beta (the quiet holds beta once captures are resolved).
     CHILD_EVAL_QS_BONUS = 0, 0, 65536, 2048;
-    /// Child evaluation, variant: 0 = also look at quiets whose child has a TT entry.
-    CHILD_EVAL_SKIP_TT = 1, 0, 1, 1;
 
     // === Lazy eval (1) ===
     /// PeSTO score threshold to skip NNUE forward pass (centipawns, absolute).
@@ -732,6 +846,49 @@ fixed! {
     /// divisor only duplicated the multiplier, and its lower bound biased the
     /// SPSA gradient; a fixed 16 lets the multiplier move in sixteenths.
     LOOKAHEAD_BONUS_DIV = 16, 16, 16, 1;
+
+    /// Added to the double extension margin in PV nodes (search units). No pair
+    /// of scores is 100000 apart: at its default a PV node never extends twice.
+    /// A value a score can reach opens the double extension there, and this
+    /// then belongs with the tunable margins.
+    SE_DOUBLE_PV = 100000, -256, 100000, 16;
+    /// Added to the triple extension margin in PV nodes, as `SE_DOUBLE_PV` is to
+    /// the double one. A triple extension is a double one first: it also needs
+    /// `SE_DOUBLE_PV` within reach.
+    SE_TRIPLE_PV = 100000, -256, 100000, 16;
+
+    // Switches between two forms of a technique: a tuner cannot walk from one to
+    // the other, a probe sets them by hand.
+    /// Smallest depth of the ProbCut confirmation search. At 1 a shallow node
+    /// still confirms with a one-ply search; at 0 the quiescence verdict stands
+    /// alone once the reduction reaches the horizon, which is what lets ProbCut
+    /// run cheaply at depths 3 to 5.
+    PROBCUT_VERIF_MIN_DEPTH = 0, 0, 1, 1;
+    /// Entry guard, node without a TT score: at 1 the static eval must reach
+    /// beta, at 0 such a node always tries ProbCut.
+    PROBCUT_EVAL_GUARD = 0, 0, 1, 1;
+    /// Entry guard: at 1 a quiet TT move keeps ProbCut out of the node, at 0
+    /// the captures are tried whatever the TT move is.
+    PROBCUT_QUIET_TT_GUARD = 0, 0, 1, 1;
+    /// At 1 ProbCut also runs in PV nodes (never at the root), its searches
+    /// still on a null window around the bound.
+    PROBCUT_PV = 1, 0, 1, 1;
+    /// At 1 ProbCut counts a node whose static eval already reaches beta as
+    /// improving, for `PROBCUT_IMPROVING_MARGIN` and `PROBCUT_IMPROVING_RED`.
+    PROBCUT_EVAL_IMPROVING = 1, 0, 1, 1;
+    /// At 1 the internal iterative reduction is applied before ProbCut, which
+    /// then sees the reduced depth; at 0 after it.
+    IIR_BEFORE_PROBCUT = 1, 0, 1, 1;
+    /// Child evaluation, variant: 1 = term relative to the node's raw eval (the
+    /// evaluated quiets do not move as a block against the others).
+    CHILD_EVAL_CENTER = 1, 0, 1, 1;
+    /// Child evaluation, variant: 1 = store the child eval in the TT (eval-only entry).
+    CHILD_EVAL_STORE = 1, 0, 1, 1;
+    /// Child evaluation, variant: 1 = the child's value is a null-window quiescence
+    /// search at the node's beta instead of its static evaluation.
+    CHILD_EVAL_QS = 0, 0, 1, 1;
+    /// Child evaluation, variant: 0 = also look at quiets whose child has a TT entry.
+    CHILD_EVAL_SKIP_TT = 1, 0, 1, 1;
 }
 
 /// Set a parameter (tunable or fixed) by name. Returns `true` if found.
@@ -893,6 +1050,10 @@ mod tests {
         assert_eq!(MOVE_OVERHEAD(), 200);
         assert!(set_param("MOVE_OVERHEAD", old_mo));
         assert_eq!(MOVE_OVERHEAD(), old_mo);
+
+        // A fixed parameter is settable too (written back unchanged: other tests
+        // search while this one runs).
+        assert!(set_param("SE_DOUBLE_PV", SE_DOUBLE_PV()));
 
         // Unknown param returns false
         assert!(!set_param("NONEXISTENT", 42));

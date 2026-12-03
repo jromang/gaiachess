@@ -36,9 +36,6 @@ pub struct AccDelta {
     pub mv: Move,
     pub moved_piece: Piece,
     pub captured_piece: Piece,
-    /// Pre-move occupancy, captured in `push()` before `make_move()`.
-    /// Avoids reconstructing old_occ from new_occ + move info in threat updates.
-    pub old_occ: u64,
     /// Per perspective, whether the move makes the opponent's queen appear or
     /// disappear: the perspective's piece-square block changes.
     pub queen_flip: [bool; 2],
@@ -50,7 +47,6 @@ impl Default for AccDelta {
             mv: Move::NONE,
             moved_piece: Piece::NONE,
             captured_piece: Piece::NONE,
-            old_occ: 0,
             queen_flip: [false; 2],
         }
     }
@@ -289,8 +285,8 @@ pub struct Accumulator {
     pub accurate: [bool; 2],
     /// Delta from the previous ply (how we got here).
     pub delta: AccDelta,
-    /// The attacks the move into this ply created and destroyed, recorded when it
-    /// was played.
+    /// The attacks the move into this ply created and destroyed: recorded when the
+    /// ply is brought up to date, never read before.
     pub(super) moved: MoveThreats,
 }
 

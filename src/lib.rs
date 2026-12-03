@@ -47,6 +47,8 @@ pub mod zobrist;
 // complete whether or not this build records anything.
 pub mod bench;
 pub mod bench_stats;
+#[cfg(all(feature = "console", not(target_arch = "wasm32")))]
+pub mod console;
 #[cfg(feature = "datagen")]
 pub mod datagen;
 #[cfg(feature = "gaiatb")]
@@ -57,18 +59,24 @@ pub mod dump;
 pub mod gui;
 #[cfg(feature = "nalimov")]
 pub mod nalimov;
+#[cfg(any(not(target_arch = "wasm32"), feature = "gui-core"))]
+pub mod play;
 #[cfg(feature = "online-tb")]
 pub mod online_tb;
 #[cfg(feature = "datagen")]
 pub mod relabel;
 pub mod shm;
+#[cfg(any(feature = "gui-core", feature = "gui-studio"))]
+pub mod sound;
+#[cfg(all(feature = "gui-studio", not(any(target_os = "haiku", target_arch = "wasm32"))))]
+pub mod studio;
 pub mod tb;
 pub mod threads;
 pub mod workers;
 #[cfg_attr(not(feature = "tree"), allow(dead_code))]
 pub mod tree;
 pub mod uci;
-#[cfg(all(windows, feature = "gui"))]
+#[cfg(all(windows, windowed))]
 pub mod win_console;
 
 /// Selects the runtime SIMD and slider implementations. Must run before any search.

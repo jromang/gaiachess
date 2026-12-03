@@ -347,6 +347,7 @@ const _BETWEEN_LINE: ([[u64; 64]; 64], [[u64; 64]; 64]) = init_between_line();
 static BETWEEN_BB: [[u64; 64]; 64] = _BETWEEN_LINE.0;
 static LINE_BB: [[u64; 64]; 64] = _BETWEEN_LINE.1;
 static ALIGNED_BB: [u64; 64] = init_aligned();
+static EMPTY_BOARD_RAYS: [[u64; 64]; 2] = init_empty_board_rays();
 
 /// One row of `LINE_BB` folded into a mask per square.
 const fn init_aligned() -> [u64; 64] {
@@ -360,6 +361,18 @@ const fn init_aligned() -> [u64; 64] {
             t += 1;
         }
         s += 1;
+    }
+    out
+}
+
+/// Bishop (0) and rook (1) attacks from each square of an empty board.
+const fn init_empty_board_rays() -> [[u64; 64]; 2] {
+    let mut out = [[0u64; 64]; 2];
+    let mut sq = 0u8;
+    while sq < 64 {
+        out[0][sq as usize] = sliding_attack_otf(sq, 0, &BISHOP_DELTAS);
+        out[1][sq as usize] = sliding_attack_otf(sq, 0, &ROOK_DELTAS);
+        sq += 1;
     }
     out
 }
@@ -813,6 +826,16 @@ pub fn line_bb(s1: Square, s2: Square) -> u64 {
 #[inline(always)]
 pub fn aligned_bb(sq: Square) -> u64 {
     ALIGNED_BB[sq.index()]
+}
+
+/// The diagonals, then the rank and file, through `sq` on an empty board.
+///
+/// What `bishop_attacks(sq, 0)` and `rook_attacks(sq, 0)` return, from two contiguous
+/// tables of 512 bytes: the empty-occupancy entries of the slider tables are one per
+/// square, far apart, and all fall in the same cache set.
+#[inline(always)]
+pub fn empty_board_rays(sq: Square) -> (u64, u64) {
+    (EMPTY_BOARD_RAYS[0][sq.index()], EMPTY_BOARD_RAYS[1][sq.index()])
 }
 
 /// All pieces of either color attacking a square (used by SEE in Phase 3).

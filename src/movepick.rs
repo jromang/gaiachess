@@ -6,9 +6,13 @@
 //! captures → bad quiets (score below a threshold, held back from the quiets).
 //! QSearch mode yields only the TT move and good captures.
 
+use std::sync::atomic::Ordering;
+
 use crate::bitboard::{both_attacks, knight_attacks, pawn_attacks};
 use crate::eval;
-use crate::history::{ButterflyHistory, CaptureHistory, ContinuationHistory, PawnHistory};
+use crate::history::{
+    ButterflyHistory, CaptureHistory, ContinuationHistory, PawnHistory, PieceToTable,
+};
 use crate::movegen;
 use crate::position::Position;
 use crate::see;
@@ -110,16 +114,16 @@ pub(crate) fn child_key(pos: &Position, m: Move, piece: Piece) -> u64 {
         key ^= ZOBRIST.ep[pos.ep_square.file() as usize];
     }
 
-    // Set new EP for a double pawn push, but only where an enemy pawn stands ready to
+    // Set new EP for a double pawn push, but only where an enemy pawn can legally
     // answer it: that is the condition make_move hashes on, and a key that hashes the
-    // file unconditionally names a position that never occurs, so the probe finds
-    // nothing.
+    // file otherwise names a position that never occurs, so the probe finds nothing.
     if piece.piece_type() == PieceType::Pawn
         && (to.rank() as i32 - from.rank() as i32).unsigned_abs() == 2
     {
         let ep = Square((from.0 + to.0) / 2);
         let us = piece.color();
-        if pawn_attacks(ep, us) & pos.piece_type_bb(PieceType::Pawn, !us) != 0 {
+        let occ = pos.occupied() ^ from.bb() ^ to.bb();
+        if pos.en_passant_capture_exists(ep, to, us, occ) {
             key ^= ZOBRIST.ep[ep.file() as usize];
         }
     }
@@ -133,6 +137,27 @@ pub(crate) fn child_key(pos: &Position, m: Move, piece: Piece) -> u64 {
     }
 
     key
+}
+
+/// Transposition-table key of the child after a move (`Position::tt_key` of the
+/// child), without performing make_move: `child_key` with the fifty-move bucket of
+/// the child's clock, which a pawn move or a capture resets and anything else,
+/// castling included, advances by one.
+#[inline]
+pub(crate) fn child_tt_key(pos: &Position, m: Move, piece: Piece) -> u64 {
+    // Reset or advanced by one, the child's clock stays in bucket 0, whose key is
+    // zero: no need to tell a capture or a pawn move from the rest.
+    if pos.halfmove_clock < crate::zobrist::FIFTY_PLAIN_MAX {
+        debug_assert!(crate::zobrist::fifty_key(pos.halfmove_clock + 1) == 0);
+        return child_key(pos, m, piece);
+    }
+    let captures = m.move_type() != MT_CASTLING && pos.board[m.to_sq().index()] != Piece::NONE;
+    let child_clock = if piece.piece_type() == PieceType::Pawn || captures {
+        0
+    } else {
+        pos.halfmove_clock.saturating_add(1)
+    };
+    child_key(pos, m, piece) ^ crate::zobrist::fifty_key(child_clock)
 }
 
 /// Get the captured piece type for a move (handles EP).
@@ -669,7 +694,7 @@ impl MovePicker {
     /// the limit of the generation stage.
     pub fn resort_quiets(&mut self, in_check: bool) {
         debug_assert!(self.stage == Stage::Quiets);
-        let limit = if in_check { i32::MIN } else { -3500 * self.depth };
+        let limit = if in_check { i32::MIN } else { -tune::QUIET_SORT_LIMIT() * self.depth };
         Self::partial_insertion_sort(&mut self.entries, self.index, self.count, limit);
     }
 
@@ -710,13 +735,16 @@ impl MovePicker {
         // before the scoring loop (software pipelining: prefetch all,
         // then probe during scoring when cache lines are warm).
         let do_lookahead = self.depth >= tune::LOOKAHEAD_MIN_DEPTH();
+        // The child keys, computed once: prefetched here, probed in the scoring loop.
+        let mut child_keys = [std::mem::MaybeUninit::<u64>::uninit(); MAX_MOVES];
         if do_lookahead {
             for i in 0..gen_count {
                 let m = self.entries[i].mv;
                 let piece = pos.board[m.from_sq().index()];
-                if piece != Piece::NONE {
-                    tt.prefetch(child_key(pos, m, piece));
-                }
+                debug_assert!(piece != Piece::NONE, "movepick: no piece on from for quiet {}", m.to_uci());
+                let key = child_tt_key(pos, m, piece);
+                child_keys[i].write(key);
+                tt.prefetch(key);
             }
         }
 
@@ -739,6 +767,21 @@ impl MovePicker {
         let w = quiet_weights(self.depth);
         debug_assert!(w.iter().all(|&x| (0..=4096).contains(&x)));
 
+        // The history tables every quiet of this node reads, resolved once: the four
+        // continuation tables hang off the stack, the pawn-history table off the
+        // pawn key.
+        let base = ply + SS_OFFSET;
+        let conts: [*const PieceToTable; 4] = [
+            stack[base - 1].conthist_ptr as *const _,
+            stack[base - 2].conthist_ptr as *const _,
+            stack[base - 4].conthist_ptr as *const _,
+            stack[base - 6].conthist_ptr as *const _,
+        ];
+        let pawn_row = pawn_history.row(pos.pawn_key);
+        // The row is shared with the other threads, which may write it between two
+        // reads: check the row, not its values.
+        debug_assert!(std::ptr::eq(pawn_row, pawn_history.row(pos.pawn_key)));
+
         // Score quiets and compact: remove the TT move, already yielded
         let mut j = 0;
         for i in 0..gen_count {
@@ -754,20 +797,13 @@ impl MovePicker {
                 m.to_uci()
             );
             let to = m.to_sq();
-            let base = ply + SS_OFFSET;
-            let cont = |offset: usize| {
-                ContinuationHistory::get(
-                    stack[base - offset].conthist_ptr as *const _,
-                    piece,
-                    to,
-                )
-            };
+            let cont = |k: usize| ContinuationHistory::get(conts[k], piece, to);
             let mut score = (w[0] * history.get(stm, m, pos.threats)
-                + w[1] * pawn_history.get(pos.pawn_key, piece, to)
-                + w[2] * cont(1)
-                + w[3] * cont(2)
-                + w[4] * cont(4)
-                + w[5] * cont(6))
+                + w[1] * pawn_row[piece.index()][to.index()].load(Ordering::Relaxed) as i32
+                + w[2] * cont(0)
+                + w[3] * cont(1)
+                + w[4] * cont(2)
+                + w[5] * cont(3))
                 / 1024;
             if m == self.killers[0] {
                 score += killer1_bonus;
@@ -786,7 +822,9 @@ impl MovePicker {
             // (NeurIPS 2024, ArXiv 2406.00877 — use cached search results
             // from previous ID iterations to predict good quiet moves)
             if do_lookahead {
-                let ckey = child_key(pos, m, piece);
+                // SAFETY: the loop above wrote the key of every generated quiet.
+                let ckey = unsafe { child_keys[i].assume_init() };
+                debug_assert!(ckey == child_tt_key(pos, m, piece));
                 if let Some(hit) = tt.probe(ckey, ply as i32 + 1, 0) {
                     #[cfg(feature = "stats")]
                     let _ = crate::ttstat::probe(tt, crate::ttstat::LOOKAHEAD, ckey, Some(&hit));
@@ -819,7 +857,7 @@ impl MovePicker {
         // Evasions are sorted in full: the depth-scaled limit would
         // leave every quiet evasion of a quiescence node (depth 0)
         // in generation order, and the first one often decides alone.
-        let limit = if pos.checkers != 0 { i32::MIN } else { -3500 * self.depth };
+        let limit = if pos.checkers != 0 { i32::MIN } else { -tune::QUIET_SORT_LIMIT() * self.depth };
         Self::partial_insertion_sort(&mut self.entries, 0, j, limit);
         // Evasions are never held back: every one of them is searched
         // in sorted order.
@@ -1100,8 +1138,8 @@ mod tests {
         let cap_history = Box::new(CaptureHistory::new());
         let pawn_history = PawnHistory::new();
         let tt = TT::new(1);
-        let mut empty: Box<PieceToTable> = Box::new([[0; Square::NUM]; Piece::NUM]);
-        let empty_ptr: *mut PieceToTable = &mut *empty;
+        let empty: Box<PieceToTable> = Box::new(crate::history::EMPTY_PIECE_TO);
+        let empty_ptr: *const PieceToTable = &raw const *empty;
         let stack: Vec<StackEntry> = (0..SS_OFFSET + 2)
             .map(|_| StackEntry { conthist_ptr: empty_ptr, ..StackEntry::default() })
             .collect();
@@ -1173,8 +1211,8 @@ mod tests {
         let cap_history = Box::new(CaptureHistory::new());
         let pawn_history = PawnHistory::new();
         let tt = TT::new(1);
-        let mut empty: Box<PieceToTable> = Box::new([[0; Square::NUM]; Piece::NUM]);
-        let empty_ptr: *mut PieceToTable = &mut *empty;
+        let empty: Box<PieceToTable> = Box::new(crate::history::EMPTY_PIECE_TO);
+        let empty_ptr: *const PieceToTable = &raw const *empty;
         let stack: Vec<StackEntry> = (0..SS_OFFSET + 2)
             .map(|_| StackEntry { conthist_ptr: empty_ptr, ..StackEntry::default() })
             .collect();
@@ -1227,8 +1265,8 @@ mod tests {
         let cap_history = Box::new(CaptureHistory::new());
         let pawn_history = PawnHistory::new();
         let tt = TT::new(1);
-        let mut empty: Box<PieceToTable> = Box::new([[0; Square::NUM]; Piece::NUM]);
-        let empty_ptr: *mut PieceToTable = &mut *empty;
+        let empty: Box<PieceToTable> = Box::new(crate::history::EMPTY_PIECE_TO);
+        let empty_ptr: *const PieceToTable = &raw const *empty;
         let stack: Vec<StackEntry> = (0..SS_OFFSET + 2)
             .map(|_| StackEntry { conthist_ptr: empty_ptr, ..StackEntry::default() })
             .collect();
@@ -1298,8 +1336,8 @@ mod tests {
         let cap_history = Box::new(CaptureHistory::new());
         let pawn_history = PawnHistory::new();
         let tt = TT::new(1);
-        let mut empty: Box<PieceToTable> = Box::new([[0; Square::NUM]; Piece::NUM]);
-        let empty_ptr: *mut PieceToTable = &mut *empty;
+        let empty: Box<PieceToTable> = Box::new(crate::history::EMPTY_PIECE_TO);
+        let empty_ptr: *const PieceToTable = &raw const *empty;
         let stack: Vec<StackEntry> = (0..SS_OFFSET + 2)
             .map(|_| StackEntry { conthist_ptr: empty_ptr, ..StackEntry::default() })
             .collect();
@@ -1341,6 +1379,12 @@ mod tests {
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 0 1",
+            // Clocks at a fifty-move bucket edge: a quiet move crosses it, castling
+            // too, a capture or a pawn move resets it. At 14 every child stays in
+            // bucket 0 (the shortcut), at 15 a quiet move leaves it.
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 14 30",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 15 30",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R b KQkq - 23 30",
             // An en passant square to clear, whatever the move played.
             "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq c6 0 2",
             // An en passant capture to play, for either side.
@@ -1379,6 +1423,12 @@ mod tests {
                     child_key(&pos, m, piece),
                     child.key,
                     "child_key mispredicts {} in {fen}",
+                    m.to_uci_960(true),
+                );
+                assert_eq!(
+                    child_tt_key(&pos, m, piece),
+                    child.tt_key(),
+                    "child_tt_key mispredicts {} in {fen}",
                     m.to_uci_960(true),
                 );
             }

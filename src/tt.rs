@@ -3,7 +3,8 @@
 //!
 //! Each cluster is 32 bytes (cache-line friendly) containing 3 entries of 10 bytes
 //! each plus 2 bytes padding. Indexed via Lemire fast-modulo reduction.
-//! Replacement policy: same-key or empty first, then lowest quality (depth - 4*age).
+//! Replacement policy: same-key or empty first, then lowest quality (depth less the
+//! weight of the entry's age).
 //!
 //! Thread-safe for Lazy SMP: every thread reads and writes the shared table at once,
 //! without a lock. Each field of an entry is an atomic, read and written `Relaxed`,
@@ -151,9 +152,6 @@ const _: () = assert!(
 
 const AGE_CYCLE: u8 = 32;
 const AGE_MASK: u8 = 31;
-/// Plies of depth one generation of age costs an entry in the choice of a victim:
-/// an entry of the previous search loses to one of this search six plies shallower.
-const AGE_WEIGHT: i32 = 6;
 
 /// Default TT size in megabytes.
 const DEFAULT_SIZE_MB: usize = 16;
@@ -424,7 +422,9 @@ impl TT {
             // Otherwise pick the lowest-quality entry
             let age = slot.flags.load(Ordering::Relaxed) >> 3;
             let relative_age = ((AGE_CYCLE + tt_age - age) & AGE_MASK) as i32;
-            let quality = depth as i32 - AGE_WEIGHT * relative_age;
+            // One search of age costs an entry `TT_AGE_WEIGHT` plies of depth: at 6, an
+            // entry of the previous search loses to one of this search six plies shallower.
+            let quality = depth as i32 - crate::tune::TT_AGE_WEIGHT() * relative_age;
             if quality < lowest_quality {
                 lowest_quality = quality;
                 replace_idx = i;
@@ -451,7 +451,8 @@ impl TT {
         // This prevents shallow qsearch entries from destroying deep alpha-beta entries.
         if bound == Bound::Exact
             || entry.key != verify
-            || depth + 2 * (pv as i32) > entry.depth as i32 - 4
+            || depth + crate::tune::TT_REPLACE_PV_BONUS() * (pv as i32)
+                > entry.depth as i32 - crate::tune::TT_REPLACE_OFFSET()
             || entry.age() != tt_age
         {
             slot.key.store(verify, Ordering::Relaxed);
@@ -593,7 +594,9 @@ impl TT {
                     0
                 } else if e.key != verify {
                     1
-                } else if depth + 2 * (pv as i32) > e.depth as i32 - 4 {
+                } else if depth + crate::tune::TT_REPLACE_PV_BONUS() * (pv as i32)
+                    > e.depth as i32 - crate::tune::TT_REPLACE_OFFSET()
+                {
                     2
                 } else {
                     3

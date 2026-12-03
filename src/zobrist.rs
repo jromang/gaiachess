@@ -82,6 +82,59 @@ pub const ZOBRIST: Zobrist = {
     }
 };
 
+/// Number of fifty-move buckets mixed into the transposition-table key.
+pub const FIFTY_BUCKETS: usize = 16;
+
+/// Fifty-move bucket of a halfmove clock: one per 8 plies from the 16th on, the
+/// first 16 plies sharing bucket 0. Two positions that differ only by their clock
+/// stay one entry within a bucket, so an entry is never replayed far from where it
+/// was searched: a cutoff stored with the fifty-move limit out of sight would
+/// otherwise come back unchanged when the limit is a few plies away
+/// (graph history interaction).
+#[inline]
+pub const fn fifty_bucket(halfmove_clock: u8) -> usize {
+    let bucket = (halfmove_clock.saturating_sub(8) / 8) as usize;
+    if bucket < FIFTY_BUCKETS {
+        bucket
+    } else {
+        FIFTY_BUCKETS - 1
+    }
+}
+
+/// Highest halfmove clock of bucket 0. Up to it the fifty-move key is zero, so the
+/// transposition-table key is the plain Zobrist key: `Position::tt_key` and
+/// `child_tt_key` skip the bucket arithmetic there, which is most nodes.
+pub const FIFTY_PLAIN_MAX: u8 = 15;
+const _: () = assert!(fifty_bucket(FIFTY_PLAIN_MAX) == 0);
+const _: () = assert!(fifty_bucket(FIFTY_PLAIN_MAX + 1) == 1);
+const _: () = assert!(FIFTY_KEYS[0] == 0);
+
+/// Keys XOR'd into the transposition-table key per fifty-move bucket. Bucket 0 is
+/// zero: early in its fifty-move window a position keeps its plain Zobrist key.
+/// Drawn from their own SplitMix64 stream, so the board keys above do not move.
+pub const FIFTY_KEYS: [u64; FIFTY_BUCKETS] = {
+    const SEED: u64 = 0x5EED_F1F7_7E50_C10C;
+    const INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut keys = [0u64; FIFTY_BUCKETS];
+    let mut state = SEED;
+    let mut i = 1;
+    while i < FIFTY_BUCKETS {
+        state = state.wrapping_add(INCREMENT);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        keys[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    keys
+};
+
+/// Key XOR'd into the transposition-table key for a halfmove clock.
+#[inline]
+pub const fn fifty_key(halfmove_clock: u8) -> u64 {
+    FIFTY_KEYS[fifty_bucket(halfmove_clock)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +172,24 @@ mod tests {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
         z = z ^ (z >> 31);
         assert_eq!(z, ZOBRIST.pieces[0][0]);
+    }
+
+    #[test]
+    fn fifty_buckets_change_every_eight_plies_from_the_sixteenth() {
+        for hmc in 0..16u8 {
+            assert_eq!(fifty_bucket(hmc), 0, "clock {hmc}");
+            assert_eq!(fifty_key(hmc), 0, "clock {hmc} keeps the plain key");
+        }
+        assert_eq!(fifty_bucket(16), 1);
+        assert_eq!(fifty_bucket(23), 1);
+        assert_eq!(fifty_bucket(24), 2);
+        assert_eq!(fifty_bucket(100), 11);
+        assert_eq!(fifty_bucket(255), FIFTY_BUCKETS - 1);
+        for b in 1..FIFTY_BUCKETS {
+            assert_ne!(FIFTY_KEYS[b], 0, "bucket {b}");
+            for c in 1..b {
+                assert_ne!(FIFTY_KEYS[b], FIFTY_KEYS[c], "buckets {b} and {c}");
+            }
+        }
     }
 }

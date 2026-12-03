@@ -1,6 +1,6 @@
 //! Move-ordering telemetry (`--features stats`): first-move cutoff rate, rank of the
 //! cutoff move and the nodes spent before it, per depth bucket, with and without a TT
-//! move. A `MOSTAT` line goes to stderr after every `bestmove`; `tools/mostat/` drives
+//! move. A `MOSTAT` line goes to stderr after every `bestmove`; `gaia measure mo` drives
 //! the engine over a fixed position set and compares two builds.
 //!
 //! Without the feature every probe is an empty inline function and the search compiles

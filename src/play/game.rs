@@ -26,6 +26,8 @@ pub enum Outcome {
 }
 
 pub struct GameState {
+    /// The position the game started from: the initial one, or one set up or pasted.
+    pub start_fen: String,
     pub pos: Position,
     /// Every move played from the start, kept so a take-back can replay from scratch.
     pub moves: Vec<Move>,
@@ -36,15 +38,26 @@ pub struct GameState {
 
 impl GameState {
     pub fn new() -> GameState {
-        let pos = Position::from_fen(STARTPOS).expect("start position must parse");
+        GameState::from_fen(STARTPOS).expect("start position must parse")
+    }
+
+    /// A game starting from `fen`; `None` if it does not parse or is not a position a
+    /// game can be played from (a side without its king, the side not to move in check).
+    pub fn from_fen(fen: &str) -> Option<GameState> {
+        let pos = Position::from_fen(fen).ok()?;
+        let kings = [Piece::WHITE_KING, Piece::BLACK_KING].map(|k| pos.pieces[k.index()].count_ones());
+        if kings != [1, 1] || pos.is_attacked_by(pos.king_sq(!pos.side_to_move), pos.side_to_move) {
+            return None;
+        }
         let mut state = GameState {
+            start_fen: fen.trim().to_string(),
             pos,
             moves: Vec::new(),
             legal: Vec::new(),
             outcome: None,
         };
         state.refresh();
-        state
+        Some(state)
     }
 
     /// Plays a move that must come from [`GameState::legal`].
@@ -80,7 +93,7 @@ impl GameState {
     }
 
     fn replay(&mut self) {
-        self.pos = Position::from_fen(STARTPOS).expect("start position must parse");
+        self.pos = Position::from_fen(&self.start_fen).expect("the start position parsed once");
         for &m in &self.moves {
             self.pos.make_move(m);
             self.pos.rebase_history();

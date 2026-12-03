@@ -99,6 +99,24 @@ fn main() {
         eprintln!("GaiaTB: {:.1} MB embedded", size as f64 / 1024.0 / 1024.0);
     }
     println!("cargo:rustc-check-cfg=cfg(gaiatb_embedded)");
+
+    // Which ways of playing a game this build has. `windowed`: a window to open, the
+    // pixel art or the studio (the studio has no Haiku or browser build). `play_ui`: any
+    // way at all, the console included. A bare launch listens for a moment before
+    // choosing between UCI and one of them.
+    let feature = |name: &str| std::env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let studio = feature("GUI_STUDIO") && target_os != "haiku" && target_arch != "wasm32";
+    let windowed = feature("GUI") || studio;
+    if windowed {
+        println!("cargo:rustc-cfg=windowed");
+    }
+    if windowed || (feature("CONSOLE") && target_arch != "wasm32") {
+        println!("cargo:rustc-cfg=play_ui");
+    }
+    println!("cargo:rustc-check-cfg=cfg(windowed)");
+    println!("cargo:rustc-check-cfg=cfg(play_ui)");
     println!("cargo:rerun-if-env-changed=GAIATB_BLOB");
 
     // Pyrrhic (Syzygy tablebase probing)
@@ -146,6 +164,15 @@ fn main() {
         println!("cargo:rustc-link-lib=be");
         println!("cargo:rustc-link-lib=media");
         println!("cargo:rerun-if-changed=src/gui/haiku_shim.cpp");
+    }
+
+    // The studio's OptiX tracer (feature `studio-optix`, #474)
+    // The device programs compiled to PTX by nvcc and embedded, the host side compiled
+    // here. Nothing of NVIDIA's is linked: the driver is loaded at run time, and a machine
+    // without it traces with OpenGL. NVIDIA's OptiX headers are not in the repository:
+    // OPTIX_ROOT names the directory whose include/ holds optix.h.
+    if studio && feature("STUDIO_OPTIX") {
+        build_optix(&target_os);
     }
 
     // Windows icon
@@ -304,4 +331,113 @@ fn push_resource(res: &mut Vec<u8>, kind: u16, id: u16, memory: u16, data: &[u8]
     res.extend_from_slice(data);
     // Every resource starts on a four-byte boundary.
     res.resize(res.len().next_multiple_of(4), 0);
+}
+
+/// The OptiX tracer of the studio: `trace.cu` to OptiX-IR and `kernels.cu` to PTX with
+/// nvcc (the program embeds them, OptiX and the driver compile them for the card at run
+/// time), `host.cpp` to a static library. CUDA 13 compiles for Turing (RTX 20) and later
+/// only, which is also where OptiX has RT cores.
+fn build_optix(target_os: &str) {
+    use std::path::Path;
+    let dir = "src/studio/board3d/optix";
+    let optix = std::env::var("OPTIX_ROOT").unwrap_or_else(|_| {
+        panic!(
+            "studio-optix: set OPTIX_ROOT to NVIDIA's OptiX headers, the directory whose \
+             include/ holds optix.h (the SDK, or https://github.com/NVIDIA/optix-dev)"
+        )
+    });
+    let optix_include = Path::new(&optix).join("include");
+    assert!(
+        optix_include.join("optix.h").exists(),
+        "studio-optix: no optix.h in {}",
+        optix_include.display()
+    );
+    let cuda = ["CUDA_PATH", "CUDA_HOME"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .chain(["/opt/cuda".to_string(), "/usr/local/cuda".to_string()])
+        .find(|p| Path::new(p).join("include/cuda.h").exists())
+        .expect("studio-optix: no CUDA toolkit (set CUDA_PATH)");
+    let nvcc = Path::new(&cuda).join("bin").join(if cfg!(windows) { "nvcc.exe" } else { "nvcc" });
+    let out = std::env::var("OUT_DIR").unwrap();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // MinGW: the C++ runtime linked in, since a Windows machine has no libstdc++-6.dll.
+    let mingw = target_os == "windows" && target_env == "gnu";
+    let mut host = cc::Build::new();
+    host.cpp(true)
+        .inherit_rustflags(false)
+        .file(Path::new(dir).join("host.cpp"))
+        .include(&optix_include)
+        .include(Path::new(&cuda).join("include"))
+        .include(dir)
+        .flag_if_supported("-std=c++17")
+        .flag_if_supported("/std:c++17");
+    if mingw {
+        host.cpp_link_stdlib(None);
+    }
+    // On Windows nvcc preprocesses with MSVC's cl.exe, which it neither finds nor sets up
+    // by itself: given the one cc found, with the environment (PATH, INCLUDE) it runs in.
+    let cl = (target_env == "msvc").then(|| host.get_compiler());
+    // The tracer as OptiX-IR, relocatable so that OptiX finds its launch parameters: from
+    // PTX, OptiX 9.1 on an RTX 5080 (driver 620.70) built a raygen that read a misaligned
+    // stack address after its second trace; the same source as OptiX-IR runs.
+    for (source, output, optix_ir) in [
+        ("trace.cu", "optix_trace.optixir", true),
+        ("kernels.cu", "optix_kernels.ptx", false),
+    ] {
+        let mut nvcc_cmd = std::process::Command::new(&nvcc);
+        nvcc_cmd.arg(if optix_ir { "-optix-ir" } else { "-ptx" });
+        nvcc_cmd.args(["-arch=compute_75", "-std=c++17", "--use_fast_math"]);
+        if optix_ir {
+            nvcc_cmd.arg("-rdc=true");
+        }
+        if let Some(cl) = &cl {
+            if cl.path().is_absolute() {
+                nvcc_cmd.arg("-ccbin").arg(cl.path());
+            }
+            // Device code only: a Visual Studio newer than this nvcc knows does no harm.
+            nvcc_cmd.arg("-allow-unsupported-compiler");
+            nvcc_cmd.envs(cl.env().iter().map(|(k, v)| (k, v)));
+        }
+        nvcc_cmd
+            .arg("-I")
+            .arg(&optix_include)
+            .arg("-I")
+            .arg(dir)
+            .arg("-o")
+            .arg(Path::new(&out).join(output))
+            .arg(Path::new(dir).join(source));
+        let status = nvcc_cmd
+            .status()
+            .unwrap_or_else(|e| panic!("studio-optix: {}: {e}", nvcc.display()));
+        assert!(status.success(), "studio-optix: nvcc failed on {source}");
+    }
+    host.compile("gaia_optix");
+    if mingw {
+        let out = std::process::Command::new(host.get_compiler().path())
+            .arg("-print-file-name=libstdc++.a")
+            .output()
+            .expect("studio-optix: the MinGW C++ compiler");
+        let lib = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let lib_dir = lib.parent().filter(|_| lib.is_absolute()).expect("studio-optix: no static libstdc++ for MinGW");
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        println!("cargo:rustc-link-lib=static=stdc++");
+        // GCC built with POSIX threads: libstdc++ calls into winpthread.
+        println!("cargo:rustc-link-lib=static=winpthread");
+    }
+    match target_os {
+        "linux" => println!("cargo:rustc-link-lib=dl"),
+        // optix_stubs.h finds nvoptix.dll through the configuration manager.
+        "windows" => {
+            println!("cargo:rustc-link-lib=cfgmgr32");
+            println!("cargo:rustc-link-lib=advapi32");
+        }
+        _ => {}
+    }
+    for file in ["gaia_optix.h", "launch.h", "glsl.h", "trace.cu", "kernels.cu", "host.cpp"] {
+        println!("cargo:rerun-if-changed={dir}/{file}");
+    }
+    for var in ["OPTIX_ROOT", "CUDA_PATH", "CUDA_HOME"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 }

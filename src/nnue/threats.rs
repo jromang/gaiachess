@@ -14,11 +14,10 @@
 //!
 //! Lookup tables are computed at compile time.
 //!
-//! **Incremental updates**: when a move is played (`Network::push`, before `make_move`),
-//! the attacks it creates and destroys are recorded for its ply (`move_threats`). The
-//! record carries no perspective: it is mapped to feature indices and applied when the
-//! ply's accumulator is first needed. Pawn pairs come from the pawn bitboards before
-//! and after the move.
+//! **Incremental updates**: when the accumulator of a ply is first needed, the attacks
+//! its move created and destroyed are recorded (`move_threats`), mapped to feature
+//! indices and applied. The record carries no perspective. Pawn pairs come from the
+//! pawn bitboards before and after the move.
 
 use crate::bitboard::{
     BISHOP_DELTAS, ROOK_DELTAS, attackers_to, init_king_attacks, init_knight_attacks,
@@ -841,6 +840,28 @@ pub(super) fn collect_moved(
     let [old_wp, old_bp] = rec.pawns_before;
     let [new_wp, new_bp] = rec.pawns_after;
     if old_wp == new_wp && old_bp == new_bp {
+        return;
+    }
+    if povs == [true, true] {
+        // Both perspectives at once: one walk over the changed pawns.
+        let mut pp_subs = [[0u32; pawn_pairs::MAX_DELTA_PAIRS]; 2];
+        let mut pp_adds = [[0u32; pawn_pairs::MAX_DELTA_PAIRS]; 2];
+        let (n_subs, n_adds) = pawn_pairs::collect_delta_both(
+            [old_wp, old_bp],
+            [new_wp, new_bp],
+            mirrored,
+            &mut pp_subs,
+            &mut pp_adds,
+        );
+        for pov in 0..2 {
+            let d = &mut dirty.by_pov[pov];
+            for &f in &pp_subs[pov][..n_subs] {
+                d.push_sub(f);
+            }
+            for &f in &pp_adds[pov][..n_adds] {
+                d.push_add(f);
+            }
+        }
         return;
     }
     for pov in 0..2 {

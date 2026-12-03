@@ -94,7 +94,10 @@ impl Queue {
 // The desktop backend. Everything above this point is backend-free, which is what
 // lets the browser build reuse it whole. Haiku is desktop too but rodio has no
 // backend there; it plays through the host backend below, like the browser.
-#[cfg(all(feature = "gui", not(target_os = "haiku")))]
+#[cfg(any(
+    all(feature = "gui", not(target_os = "haiku")),
+    all(feature = "gui-studio", not(any(target_os = "haiku", target_arch = "wasm32")))
+))]
 mod desktop {
     use super::{Sfx, synth, volume};
     use rodio::static_buffer::StaticSamplesBuffer;
@@ -124,7 +127,11 @@ mod desktop {
         /// Dropping this closes the device and silences everything, so it is kept for as
         /// long as the interface runs even though nothing reads it directly.
         _device: MixerDeviceSink,
-        clips: Vec<Clip>,
+        /// Each sound's variants, played in turn.
+        clips: Vec<Vec<Clip>>,
+        next: std::sync::atomic::AtomicUsize,
+        /// The levels of `volume`, or the clips' own (the studio's are rendered at theirs).
+        own_levels: bool,
     }
 
     impl Audio {
@@ -133,34 +140,64 @@ mod desktop {
         /// Returns `None` when there is no device to open, which is not an error worth
         /// stopping for: a machine with no sound should still be able to play chess.
         pub fn load() -> Option<Audio> {
-            let device = match DeviceSinkBuilder::open_default_sink() {
+            Audio::load_with(|sfx, _| synth::clip(sfx), 1, false)
+        }
+
+        /// The same with other clips: `render(sound, variant)` for `variants` of each,
+        /// played at their own level when `own_levels`.
+        pub fn load_with(render: impl Fn(Sfx, u32) -> Vec<f32>, variants: u32, own_levels: bool) -> Option<Audio> {
+            let mut device = match DeviceSinkBuilder::open_default_sink() {
                 Ok(device) => device,
                 Err(err) => {
                     eprintln!("no audio device, playing without sound: {err}");
                     return None;
                 }
             };
+            // Closed on purpose when the window goes: nothing to warn anyone about.
+            device.log_on_drop(false);
             let clips = Sfx::EVERY
                 .iter()
-                .map(|&sfx| Clip {
-                    samples: Vec::leak(synth::clip(sfx)),
+                .map(|&sfx| {
+                    (0..variants.max(1))
+                        .map(|v| Clip {
+                            samples: Vec::leak(render(sfx, v)),
+                        })
+                        .collect()
                 })
                 .collect();
             Some(Audio {
                 _device: device,
                 clips,
+                next: std::sync::atomic::AtomicUsize::new(0),
+                own_levels,
             })
         }
 
         pub fn play(&self, sfx: Sfx) {
-            if let Some(clip) = self.clips.get(sfx as usize) {
-                self._device.mixer().add(clip.source().amplify(volume(sfx)));
-            }
+            self.play_in(sfx, 0, usize::MAX);
+        }
+
+        /// Plays one of the variants `group * size .. (group + 1) * size` of a sound, in
+        /// turn — the takes of one piece's knock, say; all of them when there are not
+        /// that many.
+        pub fn play_in(&self, sfx: Sfx, group: usize, size: usize) {
+            let Some(all) = self.clips.get(sfx as usize).filter(|v| !v.is_empty()) else {
+                return;
+            };
+            let variants = all.get(group.saturating_mul(size)..).and_then(|v| v.get(..size.min(v.len()))).filter(|v| !v.is_empty());
+            let variants = variants.unwrap_or(all);
+            let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let clip = &variants[turn % variants.len()];
+            let level = if self.own_levels { 1.0 } else { volume(sfx) };
+            self._device.mixer().add(clip.source().amplify(level));
         }
     }
 }
 
-#[cfg(all(feature = "gui", not(target_os = "haiku")))]
+#[cfg(any(
+    all(feature = "gui", not(target_os = "haiku")),
+    all(feature = "gui-studio", not(any(target_os = "haiku", target_arch = "wasm32")))
+))]
 pub use desktop::Audio;
 
 // The host backend, shared by the two builds whose mixer lives outside this crate. No
@@ -170,7 +207,7 @@ pub use desktop::Audio;
 // out of the workspace, whose `links = "alsa"` cannot coexist with the one rodio
 // brings); on Haiku they come from the native shim's BSoundPlayer mixer.
 #[cfg(any(
-    all(feature = "gui-core", not(feature = "gui")),
+    all(feature = "gui-core", not(feature = "gui"), not(feature = "gui-studio")),
     all(feature = "gui", target_os = "haiku")
 ))]
 mod host {
@@ -208,7 +245,7 @@ mod host {
 }
 
 #[cfg(any(
-    all(feature = "gui-core", not(feature = "gui")),
+    all(feature = "gui-core", not(feature = "gui"), not(feature = "gui-studio")),
     all(feature = "gui", target_os = "haiku")
 ))]
 pub use host::Audio;

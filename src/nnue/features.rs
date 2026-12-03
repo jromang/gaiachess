@@ -80,11 +80,58 @@ pub fn feature_index(
     opponent_queen: bool,
 ) -> usize {
     let flip = flip_mask(king_sq, perspective);
-    let blk = block(king_sq, perspective, opponent_queen);
     let rel_sq = (square.0 ^ flip) as usize;
-    let idx = blk * PSQ_PER_BLOCK + plane(piece_type, piece_color != perspective) * 64 + rel_sq;
+    let piece = piece_type.index() * 2 + piece_color.index();
+    let idx = PSQ_OFFSETS[perspective.index()][king_sq.index()][opponent_queen as usize][piece]
+        as usize
+        + rel_sq;
+    debug_assert_eq!(
+        idx,
+        block(king_sq, perspective, opponent_queen) * PSQ_PER_BLOCK
+            + plane(piece_type, piece_color != perspective) * 64
+            + rel_sq,
+        "K32Q2 offset table"
+    );
     debug_assert!(idx < super::PSQ_SIZE, "K32Q2 index {idx}");
     idx
+}
+
+/// `block × PSQ_PER_BLOCK + plane × 64` by perspective, king square, opponent queen
+/// and piece (`type × 2 + colour`): everything of a feature index but the square,
+/// which a move asks for two or three pieces under the same king.
+static PSQ_OFFSETS: [[[[u16; 12]; QUEEN_STATES]; 64]; 2] = build_psq_offsets();
+
+const fn build_psq_offsets() -> [[[[u16; 12]; QUEEN_STATES]; 64]; 2] {
+    let mut out = [[[[0u16; 12]; QUEEN_STATES]; 64]; 2];
+    let mut perspective = 0;
+    while perspective < 2 {
+        let mut king = 0;
+        while king < 64 {
+            let flip = (if (king & 7) >= 4 { 7 } else { 0 }) ^ (56 * perspective);
+            let bucket = KING_BUCKETS[king ^ flip];
+            let mut queen = 0;
+            while queen < QUEEN_STATES {
+                let blk = bucket * QUEEN_STATES + queen;
+                let mut piece = 0;
+                while piece < 12 {
+                    let (pt, color) = (piece / 2, piece % 2);
+                    let plane = if pt == 5 {
+                        KING_PLANE
+                    } else {
+                        (color != perspective) as usize * 5 + pt
+                    };
+                    let offset = blk * PSQ_PER_BLOCK + plane * 64;
+                    assert!(offset + 63 <= u16::MAX as usize);
+                    out[perspective][king][queen][piece] = offset as u16;
+                    piece += 1;
+                }
+                queen += 1;
+            }
+            king += 1;
+        }
+        perspective += 1;
+    }
+    out
 }
 
 /// Check whether an accumulator refresh is needed when the king moves.

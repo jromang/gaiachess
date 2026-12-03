@@ -617,7 +617,10 @@ impl UciSession {
         #[cfg(feature = "online-tb")]
         out!("option name OnlineTB type check default false");
         #[cfg(feature = "spsa")]
-        crate::tune::print_uci_options();
+        {
+            crate::tune::print_uci_options();
+            crate::tune::print_uci_options_fixed();
+        }
         out!("uciok");
     }
 }

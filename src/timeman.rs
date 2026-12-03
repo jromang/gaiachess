@@ -137,6 +137,11 @@ const CENTI_MTG_OPEN: i64 = 5051;
 const CENTI_MTG_MAX: i64 = 5000;
 /// Below one second of clock the horizon shrinks with it, at this rate per ms.
 const CENTI_MTG_PER_MS: f64 = 5.051;
+/// The overhead charged over the horizon never takes more than this share of the
+/// clock, in percent. Paid on fifty moves, a 40 ms overhead is two seconds: on a
+/// shorter clock it would leave nothing to allocate, and every move would be played
+/// at once while the clock still holds a second or two.
+const OVERHEAD_CLOCK_PCT: i64 = 50;
 /// Longest clock or increment taken at face value (ms), about 35 years. No game
 /// has one, and below it the horizon arithmetic cannot overflow an i64.
 const CLOCK_CAP_MS: u64 = 1 << 40;
@@ -236,7 +241,8 @@ pub const INITIAL_TIME_REDUCTION: f64 = 0.85;
 /// `overhead` is what the host is expected to eat per move, and the formula takes
 /// it far more seriously than its size suggests: it is subtracted once for every
 /// move of the horizon, twice over, so at blitz ten milliseconds of it are worth
-/// a tenth of the budget.
+/// a tenth of the budget. Never more than half the clock, though: below a few
+/// seconds the horizon's overheads would otherwise swallow it whole.
 ///
 /// `game_ply` is the number of half-moves played since the start of the game,
 /// not since the root: how far into the game we are is exactly what tilts the
@@ -278,15 +284,20 @@ fn clock_bounds(
         None => CENTI_MTG_OPEN,
     };
     // Under a second, shrink the horizon with the clock: pretending fifty moves
-    // are left when a tenth of a second is would allocate nothing at all.
-    if t < 1000 {
+    // are left when a tenth of a second is would allocate nothing at all. Not in a
+    // cyclic control, whose horizon is the real one: shrunk, it charges the overhead
+    // for moves that come after the clock is refilled, and leaves nothing for these.
+    if t < 1000 && mtg.is_none() {
         centi_mtg = (t as f64 * CENTI_MTG_PER_MS) as i64;
     }
     debug_assert!(centi_mtg > 0, "centi-mtg {centi_mtg} must be positive");
 
     // What the clock is really worth over the horizon: every move to come pays
     // the overhead twice over, and every one but this move earns an increment.
-    let time_left = (t + (inc * (centi_mtg - 100) - overhead * (200 + centi_mtg)) / 100).max(1);
+    // In centi-milliseconds, like the horizon; the overhead is capped at a share of
+    // the clock, so that a short clock is not spent on overheads it will never pay.
+    let overhead_reserve = (overhead * (200 + centi_mtg)).min(OVERHEAD_CLOCK_PCT * t);
+    let time_left = (t + (inc * (centi_mtg - 100) - overhead_reserve) / 100).max(1);
 
     let (opt_scale, max_scale) = if mtg.is_none() {
         if *time_adjust < 0.0 {
@@ -518,19 +529,23 @@ mod tests {
             (0, 0, None, 0, 10, 0, 0),
             // At our own default. Note what a few milliseconds do at blitz and how
             // little they do at a long time control.
-            (2000, 100, None, 0, 40, 61, 253),
-            (2000, 100, None, 40, 40, 107, 704),
-            (2000, 100, None, 80, 40, 130, 858),
+            // Two seconds pay half of fifty-odd overheads: the cap holds the reserve
+            // to one second.
+            (2000, 100, None, 0, 40, 78, 326),
+            (2000, 100, None, 40, 40, 136, 898),
+            (2000, 100, None, 80, 40, 166, 1098),
             (10000, 100, None, 20, 40, 296, 1966),
             (60000, 600, None, 40, 40, 3264, 21783),
             (180000, 2000, None, 40, 40, 12077, 80628),
             (3000, 2000, None, 0, 40, 721, 2425),
             (60000, 0, None, 0, 40, 1121, 7474),
-            // Under a couple of seconds the overhead is most of the clock and there
-            // is nothing left to allocate: play what depth one found.
-            (1000, 0, None, 10, 40, 0, 0),
-            (500, 0, None, 4, 40, 0, 0),
+            // Under a couple of seconds the overhead would be the whole clock; capped,
+            // it leaves half of it to allocate.
+            (1000, 0, None, 10, 40, 4, 6),
+            (500, 0, None, 4, 40, 1, 0),
             (60000, 600, Some(40), 20, 40, 2148, 12233),
+            // A cyclic control keeps its horizon under a second: four moves on 900 ms.
+            (900, 0, Some(4), 60, 40, 230, 390),
             (60000, 600, Some(1), 0, 40, 52694, 49460),
             (0, 0, None, 0, 40, 0, 0),
         ];
@@ -576,16 +591,49 @@ mod tests {
 
     /// Ten milliseconds of overhead are worth a tenth of a blitz budget, because
     /// the formula pays it on every move of the horizon rather than on this one.
+    /// Ten seconds: on two, both overheads hit the cap and cost the same.
     #[test]
     fn the_overhead_costs_far_more_than_its_size() {
         let mut a = TIME_ADJUST_UNSET;
-        let (lean, _) = clock_bounds(2000, 100, None, 40, 30, &mut a);
+        let (lean, _) = clock_bounds(10_000, 100, None, 40, 30, &mut a);
         let mut b = TIME_ADJUST_UNSET;
-        let (fat, _) = clock_bounds(2000, 100, None, 40, 40, &mut b);
+        let (fat, _) = clock_bounds(10_000, 100, None, 40, 40, &mut b);
         assert!(
             fat < lean && lean - fat > 10,
             "10 ms of overhead moved the budget from {lean} to {fat}, expected far more than 10"
         );
+    }
+
+    /// A clock of a second or two used to leave nothing once fifty overheads were
+    /// paid out of it, and the engine played every move in a millisecond. Capped at
+    /// half the clock, the overhead leaves a budget all the way down, smaller as the
+    /// clock runs out.
+    #[test]
+    fn a_short_clock_still_buys_time() {
+        let bounds = |time, inc, overhead| {
+            let mut adjust = TIME_ADJUST_UNSET;
+            clock_bounds(time, inc, None, 60, overhead, &mut adjust)
+        };
+        let mut last = u64::MAX;
+        for time in [2000u64, 1500, 1000, 700] {
+            for inc in [0, 10] {
+                let (opt, max) = bounds(time, inc, 40);
+                assert!(
+                    opt > 0 && max > 0,
+                    "{time}+{inc} with 40 ms of overhead: {opt} / {max}"
+                );
+            }
+            let (opt, _) = bounds(time, 10, 40);
+            assert!(
+                opt <= last,
+                "{time} ms bought {opt}, more than {last} on a longer clock"
+            );
+            last = opt;
+        }
+        // Where fifty overheads fit in half the clock the cap changes nothing: the
+        // golden table's rows at ten seconds and more are those of the formula
+        // without it.
+        assert!(40 * (200 + CENTI_MTG_OPEN) <= OVERHEAD_CLOCK_PCT * 10_000);
     }
 
     #[test]
@@ -606,8 +654,10 @@ mod tests {
 
         // A clock too short to tilt leaves it negative, so the next move computes
         // it again instead of freezing a value that says nothing.
+        // Forty milliseconds: with the overhead capped at half the clock, a second
+        // is now long enough to tilt.
         let mut short = TIME_ADJUST_UNSET;
-        clock_bounds(1000, 0, None, 0, 30, &mut short);
+        clock_bounds(40, 0, None, 0, 30, &mut short);
         assert!(
             short < 0.0,
             "tilt {short} on a spent clock should stay unset"

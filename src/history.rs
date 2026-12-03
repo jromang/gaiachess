@@ -10,6 +10,33 @@ use std::sync::atomic::{AtomicI16, Ordering};
 use crate::types::{Color, MAX_PLY, Move, Piece, PieceType, Square};
 use crate::largemem::{LargeBox, LargeMem};
 
+/// The value a history table starts from, as the `i16` its entries hold: what a move
+/// never tried is taken to be worth. `limit` is the bound of the table.
+#[inline]
+fn start_value(value: i32, limit: i32) -> i16 {
+    debug_assert!(
+        value.abs() <= limit && limit <= i16::MAX as i32,
+        "history start value {value} beyond the bound {limit} of its table"
+    );
+    value as i16
+}
+
+/// Writes `value` over `len` entries from `first`. Zero is written as bytes, the way
+/// a fresh table is.
+///
+/// # Safety
+/// The `len` entries lie within one allocation and nothing reads or writes them
+/// meanwhile.
+#[inline]
+unsafe fn fill_entries(first: *mut AtomicI16, len: usize, value: i16) {
+    if value == 0 {
+        unsafe { std::ptr::write_bytes(first, 0, len) };
+    } else {
+        // An `AtomicI16` has the layout of an `i16`.
+        unsafe { std::slice::from_raw_parts_mut(first.cast::<i16>(), len) }.fill(value);
+    }
+}
+
 /// Largest bound any move-ordering table may be given: values are stored as i16.
 const MAX_HISTORY: i32 = 32000;
 
@@ -57,15 +84,22 @@ pub struct ButterflyHistory {
 impl ButterflyHistory {
     pub fn new() -> Self {
         ButterflyHistory {
-            table: [[[[0i16; 64 * 64]; 2]; 2]; 2],
+            table: [[[[Self::start(); 64 * 64]; 2]; 2]; 2],
         }
     }
 
+    #[inline]
+    fn start() -> i16 {
+        start_value(crate::tune::HIST_FILL_MAIN(), crate::tune::HIST_MAX_BUTTERFLY())
+    }
+
+    /// Every entry back to its start value.
     pub fn clear(&mut self) {
+        let start = Self::start();
         for side in &mut self.table {
             for ft in side {
                 for tt in ft {
-                    tt.fill(0);
+                    tt.fill(start);
                 }
             }
         }
@@ -112,51 +146,120 @@ impl ButterflyHistory {
     }
 }
 
-/// Number of pawn hash entries for pawn history table.
-const PAWN_HIST_SIZE: usize = 1024;
+/// Pawn-structure rows of the pawn history per thread.
+const PAWN_HIST_SIZE: usize = 8192;
 
-/// Pawn history: `[pawn_key % SIZE][piece][to_sq]`.
+/// One pawn structure's row of the pawn history: `[piece][to_sq]`, relaxed atomics.
+pub type PawnRow = [[AtomicI16; Square::NUM]; Piece::NUM];
+
+/// Pawn history: `[pawn_key & mask][piece][to_sq]`.
 ///
 /// Scores quiet moves based on the current pawn structure. The same piece-to
 /// move can receive different scores depending on which pawns are on the board.
-/// Size: 1024 * 12 * 64 * 2 bytes = 1.5 MB (heap-allocated via inner Box).
 ///
-/// Size: 1024 * 12 * 64 * 2 bytes = 1.5 MB (heap-allocated via inner Box).
+/// Shared by the search threads of a node, like the correction and continuation
+/// histories, and for the same reason: it is indexed by structure, which nothing
+/// makes differ from one thread to the next. Relaxed atomics, load-compute-store
+/// without a lock (see [`SharedCorrectionHistory`]). It holds [`PAWN_HIST_SIZE`]
+/// `* next_power_of_two(threads)` rows, so that the rows per thread, and with them
+/// the collision rate, stay what they are at one thread.
+/// Size per thread: 8192 * 12 * 64 * 2 bytes = 12 MB (large pages).
 pub struct PawnHistory {
-    table: LargeBox<[[[i16; Square::NUM]; Piece::NUM]; PAWN_HIST_SIZE]>,
+    table: LargeMem,
+    /// Rows in `table`.
+    rows: usize,
+    mask: usize,
 }
 
+const _: () = assert!(PAWN_HIST_SIZE.is_power_of_two());
+
 impl PawnHistory {
+    /// A table for one thread.
     pub fn new() -> Self {
+        Self::for_threads(1)
+    }
+
+    /// A zeroed table sized for `threads` threads. Its pages are placed on the memory
+    /// node of whichever thread first writes them: a start value other than zero comes
+    /// with the first [`Self::clear`], not from here.
+    pub fn for_threads(threads: usize) -> Self {
+        debug_assert!(threads > 0, "PawnHistory: zero threads");
+        let rows = PAWN_HIST_SIZE * threads.max(1).next_power_of_two();
         PawnHistory {
-            // SAFETY: an all-zero integer array is a valid empty table.
-            table: unsafe { LargeBox::new_zeroed() },
+            table: LargeMem::zeroed(rows * size_of::<PawnRow>(), false),
+            rows,
+            mask: rows - 1,
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Every entry back to its start value. Must not run during a search.
+    pub fn clear(&self) {
+        self.clear_part(0, 1);
+    }
+
+    /// Whether a table fresh from the system, all zeros, is not yet at its start value.
+    pub fn needs_first_clear() -> bool {
+        crate::tune::HIST_FILL_PAWN() != 0
+    }
+
+    /// Reset the `part`-th of `parts` contiguous slices of rows, so that the threads
+    /// sharing the table can clear it together. Must not run during a search.
+    pub fn clear_part(&self, part: usize, parts: usize) {
+        debug_assert!(part < parts, "PawnHistory::clear_part: part {part} of {parts}");
+        let stride = self.rows / parts;
+        let start = stride * part;
+        let end = if part + 1 == parts { self.rows } else { start + stride };
+        debug_assert!(start <= end && end <= self.rows);
+        // SAFETY: the range lies within the table; callers clear disjoint slices
+        // while no search runs, so nothing reads them concurrently.
         unsafe {
-            std::ptr::write_bytes(self.table.as_mut_ptr(), 0, PAWN_HIST_SIZE);
+            let first = self.table.as_ptr().cast::<PawnRow>().add(start);
+            let cells = (end - start) * (size_of::<PawnRow>() / size_of::<AtomicI16>());
+            let value = start_value(crate::tune::HIST_FILL_PAWN(), crate::tune::HIST_MAX_PAWN());
+            fill_entries(first.cast::<AtomicI16>(), cells, value);
         }
+    }
+
+    /// The piece-to row of one pawn structure: what `get` reads for every move
+    /// of a position, resolved once.
+    #[inline]
+    pub fn row(&self, pawn_key: u64) -> &PawnRow {
+        let idx = pawn_key as usize & self.mask;
+        debug_assert!(idx < self.rows, "PawnHistory: row {idx} OOB");
+        // SAFETY: `idx` is masked into the table, which holds `rows` zero-initialised,
+        // and therefore valid, rows of atomics.
+        unsafe { &*self.table.as_ptr().cast::<PawnRow>().add(idx) }
     }
 
     #[inline]
     pub fn get(&self, pawn_key: u64, piece: Piece, to: Square) -> i32 {
         debug_assert!(piece.0 < 12, "PawnHistory::get: piece {} invalid", piece.0);
         debug_assert!(to.0 < 64, "PawnHistory::get: to sq {} OOB", to.0);
-        self.table[pawn_key as usize % PAWN_HIST_SIZE][piece.index()][to.index()] as i32
+        self.row(pawn_key)[piece.index()][to.index()].load(Ordering::Relaxed) as i32
     }
 
+    /// Whether every entry holds the start value.
+    #[cfg(test)]
+    pub fn is_clear(&self) -> bool {
+        let start = start_value(crate::tune::HIST_FILL_PAWN(), crate::tune::HIST_MAX_PAWN());
+        (0..self.rows as u64).all(|key| {
+            self.row(key).iter().flatten().all(|v| v.load(Ordering::Relaxed) == start)
+        })
+    }
+
+    /// Gravity update: load, compute, store (see [`gravity`]).
     #[inline]
-    pub fn update(&mut self, pawn_key: u64, piece: Piece, to: Square, bonus: i32) {
+    pub fn update(&self, pawn_key: u64, piece: Piece, to: Square, bonus: i32) {
         debug_assert!(
             piece.0 < 12,
             "PawnHistory::update: piece {} invalid",
             piece.0
         );
         debug_assert!(to.0 < 64, "PawnHistory::update: to sq {} OOB", to.0);
-        let entry = &mut self.table[pawn_key as usize % PAWN_HIST_SIZE][piece.index()][to.index()];
-        gravity(entry, bonus, crate::tune::HIST_MAX_PAWN());
+        let slot = &self.row(pawn_key)[piece.index()][to.index()];
+        let mut val = slot.load(Ordering::Relaxed);
+        gravity(&mut val, bonus, crate::tune::HIST_MAX_PAWN());
+        slot.store(val, Ordering::Relaxed);
     }
 }
 
@@ -233,15 +336,22 @@ pub struct CaptureHistory {
 impl CaptureHistory {
     pub fn new() -> Self {
         CaptureHistory {
-            table: [[[[0i16; PieceType::NUM]; 2]; Square::NUM]; Piece::NUM],
+            table: [[[[Self::start(); PieceType::NUM]; 2]; Square::NUM]; Piece::NUM],
         }
     }
 
+    #[inline]
+    fn start() -> i16 {
+        start_value(crate::tune::HIST_FILL_CAPTURE(), crate::tune::HIST_MAX_CAPTURE())
+    }
+
+    /// Every entry back to its start value.
     pub fn clear(&mut self) {
+        let start = Self::start();
         for piece in &mut self.table {
             for sq in piece.iter_mut() {
                 for thr in sq.iter_mut() {
-                    thr.fill(0);
+                    thr.fill(start);
                 }
             }
         }
@@ -281,45 +391,82 @@ impl CaptureHistory {
     }
 }
 
-/// Piece-to-square history subtable: `[piece][to_sq]` (i16).
+/// Piece-to-square history subtable: `[piece][to_sq]`.
 ///
 /// One subtable exists per previous move's (is_capture, piece, to_sq) context.
+/// Entries are relaxed atomics, since the continuation history is shared by the
+/// search threads (see [`ContinuationHistory`]); a relaxed load or store of an
+/// `i16` is a plain move on every target.
 /// Size per subtable: 12 * 64 * 2 bytes = 1,536 bytes (~1.5 KB).
-pub type PieceToTable = [[i16; Square::NUM]; Piece::NUM];
+pub type PieceToTable = [[AtomicI16; Square::NUM]; Piece::NUM];
+
+/// A zeroed subtable, for the stack entries that have no move context.
+pub const EMPTY_PIECE_TO: PieceToTable =
+    [const { [const { AtomicI16::new(0) }; Square::NUM] }; Piece::NUM];
+
+/// The whole continuation table: `[is_capture][prev_piece][prev_to]`.
+type ContTable = [[[PieceToTable; Square::NUM]; Piece::NUM]; 2];
 
 /// Continuation history: `[is_capture][prev_piece][prev_to]` → `PieceToTable`.
 ///
 /// Captures the relationship "if previous move was piece X to square Y,
 /// then piece A to square B is likely good/bad."
-/// Total: 2 * 12 * 64 * 1536 bytes ≈ 2.25 MB (heap-allocated).
+///
+/// Shared by the search threads of a node, the way the correction histories are:
+/// which reply follows which move is knowledge about the game, not about one
+/// thread's tree, and every thread can reuse it. The butterfly and capture
+/// histories stay per thread: they are what keeps Lazy SMP threads searching
+/// different trees. Entries are read and written with relaxed atomics and no
+/// lock (see [`SharedCorrectionHistory`]): a concurrent update can lose a step,
+/// never the clamp. The size does not depend on the thread count.
+/// Total: 2 * 12 * 64 * 1536 bytes ≈ 2.25 MB (large pages).
 pub struct ContinuationHistory {
-    table: LargeBox<[[[PieceToTable; Square::NUM]; Piece::NUM]; 2]>,
+    table: LargeBox<ContTable>,
 }
 
 impl ContinuationHistory {
+    /// A zeroed table. A start value other than zero comes with the first
+    /// [`Self::clear`], written by the thread that will search on those pages.
     pub fn new() -> Self {
-        // SAFETY: an all-zero integer array is a valid empty table.
+        // SAFETY: all-zero bits are a valid array of atomic integers.
         let table = unsafe { LargeBox::new_zeroed() };
         ContinuationHistory { table }
     }
 
-    pub fn clear(&mut self) {
+    /// Every entry back to its start value. Must not run during a search.
+    pub fn clear(&self) {
+        self.clear_part(0, 1);
+    }
+
+    /// Whether a table fresh from the system, all zeros, is not yet at its start value.
+    pub fn needs_first_clear() -> bool {
+        crate::tune::HIST_FILL_CONT() != 0
+    }
+
+    /// Reset the `part`-th of `parts` contiguous slices of subtables, so that the
+    /// threads sharing the table can clear it together. Must not run during a search.
+    pub fn clear_part(&self, part: usize, parts: usize) {
+        debug_assert!(part < parts, "ContinuationHistory::clear_part: part {part} of {parts}");
+        const SUBTABLES: usize = 2 * Piece::NUM * Square::NUM;
+        let stride = SUBTABLES / parts;
+        let start = stride * part;
+        let end = if part + 1 == parts { SUBTABLES } else { start + stride };
+        debug_assert!(start <= end && end <= SUBTABLES);
+        let base = (&raw const *self.table).cast::<PieceToTable>();
+        // SAFETY: the range lies within the table; callers clear disjoint slices
+        // while no search runs, so nothing reads them concurrently.
         unsafe {
-            let ptr = &raw mut *self.table as *mut u8;
-            let size = std::mem::size_of::<[[[PieceToTable; Square::NUM]; Piece::NUM]; 2]>();
-            std::ptr::write_bytes(ptr, 0, size);
+            let first = base.add(start).cast_mut();
+            let cells = (end - start) * (size_of::<PieceToTable>() / size_of::<AtomicI16>());
+            let value = start_value(crate::tune::HIST_FILL_CONT(), crate::tune::HIST_MAX_CONT());
+            fill_entries(first.cast::<AtomicI16>(), cells, value);
         }
     }
 
-    /// Get a mutable pointer to the subtable for a given previous move context.
+    /// Get a pointer to the subtable for a given previous move context.
     /// This pointer is stored on the search stack and used later for lookups/updates.
     #[inline]
-    pub fn subtable_ptr(
-        &mut self,
-        is_capture: bool,
-        piece: Piece,
-        to: Square,
-    ) -> *mut PieceToTable {
+    pub fn subtable_ptr(&self, is_capture: bool, piece: Piece, to: Square) -> *const PieceToTable {
         debug_assert!(
             piece.0 < 12,
             "ContinuationHistory::subtable_ptr: piece NONE"
@@ -329,32 +476,36 @@ impl ContinuationHistory {
             "ContinuationHistory::subtable_ptr: sq OOB {}",
             to.0
         );
-        &raw mut self.table[is_capture as usize][piece.index()][to.index()]
+        &raw const self.table[is_capture as usize][piece.index()][to.index()]
+    }
+
+    /// The entry of `(piece, to)` in a subtable.
+    #[inline(always)]
+    fn entry<'a>(subtable_ptr: *const PieceToTable, piece: Piece, to: Square) -> &'a AtomicI16 {
+        debug_assert!(
+            !subtable_ptr.is_null(),
+            "ContinuationHistory: null subtable pointer"
+        );
+        debug_assert!(piece.0 < 12, "ContinuationHistory: piece NONE");
+        debug_assert!(to.0 < 64, "ContinuationHistory: sq OOB {}", to.0);
+        // SAFETY: subtable pointers come from `subtable_ptr` or a thread's sentinel,
+        // both of which outlive the search that holds them.
+        unsafe { &(*subtable_ptr)[piece.index()][to.index()] }
     }
 
     /// Get the continuation history score from a subtable pointer.
     #[inline]
     pub fn get(subtable_ptr: *const PieceToTable, piece: Piece, to: Square) -> i32 {
-        debug_assert!(
-            !subtable_ptr.is_null(),
-            "ContinuationHistory::get: null ptr"
-        );
-        debug_assert!(piece.0 < 12, "ContinuationHistory::get: piece NONE");
-        debug_assert!(to.0 < 64, "ContinuationHistory::get: sq OOB {}", to.0);
-        unsafe { (*subtable_ptr)[piece.index()][to.index()] as i32 }
+        Self::entry(subtable_ptr, piece, to).load(Ordering::Relaxed) as i32
     }
 
-    /// Gravity update via a subtable pointer.
+    /// Gravity update via a subtable pointer: load, compute, store (see [`gravity`]).
     #[inline]
-    pub fn update(subtable_ptr: *mut PieceToTable, piece: Piece, to: Square, bonus: i32) {
-        debug_assert!(
-            !subtable_ptr.is_null(),
-            "ContinuationHistory::update: null ptr"
-        );
-        debug_assert!(piece.0 < 12, "ContinuationHistory::update: piece NONE");
-        debug_assert!(to.0 < 64, "ContinuationHistory::update: sq OOB {}", to.0);
-        let entry = unsafe { &mut (*subtable_ptr)[piece.index()][to.index()] };
-        gravity(entry, bonus, crate::tune::HIST_MAX_CONT());
+    pub fn update(subtable_ptr: *const PieceToTable, piece: Piece, to: Square, bonus: i32) {
+        let slot = Self::entry(subtable_ptr, piece, to);
+        let mut val = slot.load(Ordering::Relaxed);
+        gravity(&mut val, bonus, crate::tune::HIST_MAX_CONT());
+        slot.store(val, Ordering::Relaxed);
     }
 
     /// Gravity update against a shared base: `val += bonus - base * |bonus| / gravity`.
@@ -362,19 +513,13 @@ impl ContinuationHistory {
     /// of them saturates together with the score the move is ordered by.
     #[inline]
     pub fn update_with_base(
-        subtable_ptr: *mut PieceToTable,
+        subtable_ptr: *const PieceToTable,
         piece: Piece,
         to: Square,
         bonus: i32,
         base: i32,
         gravity: i32,
     ) {
-        debug_assert!(
-            !subtable_ptr.is_null(),
-            "ContinuationHistory::update_with_base: null ptr"
-        );
-        debug_assert!(piece.0 < 12, "ContinuationHistory::update_with_base: piece NONE");
-        debug_assert!(to.0 < 64, "ContinuationHistory::update_with_base: sq OOB {}", to.0);
         debug_assert!(gravity > 0, "gravity divisor {gravity}");
         let max = crate::tune::HIST_MAX_CONT();
         debug_assert!(
@@ -383,10 +528,10 @@ impl ContinuationHistory {
         );
         debug_assert!(base.abs() <= 8 * max, "combined base {base} out of range");
         let bonus = bonus.clamp(-max, max);
-        let entry = unsafe { &mut (*subtable_ptr)[piece.index()][to.index()] };
-        let val = *entry as i32;
+        let slot = Self::entry(subtable_ptr, piece, to);
+        let val = slot.load(Ordering::Relaxed) as i32;
         let new_val = val + bonus - base * bonus.abs() / gravity;
-        *entry = new_val.clamp(-max, max) as i16;
+        slot.store(new_val.clamp(-max, max) as i16, Ordering::Relaxed);
     }
 }
 
@@ -786,6 +931,51 @@ mod tests {
             h.update(CorrKind::NonPawnWhite, key, Color::White, bonus);
             assert_eq!(h.get(CorrKind::NonPawnWhite, key, Color::White), expected);
         }
+    }
+
+    #[test]
+    fn a_cleared_history_reads_its_start_value_everywhere() {
+        use crate::tune;
+        let mv = Move::new(Square(12), Square(28));
+        let (piece, to) = (Piece(1), Square(28));
+
+        let mut main = ButterflyHistory::new();
+        assert_eq!(main.get(Color::White, mv, 0), tune::HIST_FILL_MAIN());
+        main.update(Color::White, mv, 0, 900);
+        assert_ne!(main.get(Color::White, mv, 0), tune::HIST_FILL_MAIN());
+        main.clear();
+        assert_eq!(main.get(Color::White, mv, 0), tune::HIST_FILL_MAIN());
+        assert_eq!(main.get(Color::Black, mv, u64::MAX), tune::HIST_FILL_MAIN());
+
+        let mut capture = CaptureHistory::new();
+        capture.update(0, piece, to, PieceType::Knight, 900);
+        assert_ne!(capture.get(0, piece, to, PieceType::Knight), tune::HIST_FILL_CAPTURE());
+        capture.clear();
+        assert_eq!(capture.get(0, piece, to, PieceType::Knight), tune::HIST_FILL_CAPTURE());
+
+        // The shared tables are cleared by slices: every slice, the last entry included.
+        let pawn = PawnHistory::for_threads(3);
+        let last_key = pawn.rows as u64 - 1;
+        pawn.update(last_key, Piece(11), Square(63), 900);
+        pawn.update(0, piece, to, 900);
+        assert!(!pawn.is_clear());
+        for part in 0..3 {
+            pawn.clear_part(part, 3);
+        }
+        assert!(pawn.is_clear());
+        assert_eq!(pawn.get(last_key, Piece(11), Square(63)), tune::HIST_FILL_PAWN());
+
+        let cont = ContinuationHistory::new();
+        let first = cont.subtable_ptr(false, Piece(0), Square(0));
+        let last = cont.subtable_ptr(true, Piece(11), Square(63));
+        ContinuationHistory::update(first, piece, to, 900);
+        ContinuationHistory::update(last, Piece(11), Square(63), 900);
+        assert_ne!(ContinuationHistory::get(first, piece, to), tune::HIST_FILL_CONT());
+        for part in 0..5 {
+            cont.clear_part(part, 5);
+        }
+        assert_eq!(ContinuationHistory::get(first, piece, to), tune::HIST_FILL_CONT());
+        assert_eq!(ContinuationHistory::get(last, Piece(11), Square(63)), tune::HIST_FILL_CONT());
     }
 
     #[test]

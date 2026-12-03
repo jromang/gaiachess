@@ -20,7 +20,7 @@
 //! Submodules:
 //!   - `features`: K32Q2 indexing (32 king buckets, opponent queen, horizontal mirroring)
 //!   - `threats`: pairwise threat features (59,808), incremental dirty updates
-//!   - `move_threats`: the threat changes of a move, recorded when it is played
+//!   - `move_threats`: the threat changes of a move, recorded when its ply is first needed
 //!   - `pawn_pairs`: 3-file pawn-pawn relations (4,560)
 //!   - `accumulator`: the accumulator, piece-square changes of a move, Finny cache
 //!   - `network`: NNUEParams struct (~114 MB), weight loading
@@ -265,8 +265,9 @@ impl Network {
         self.debug_check(pos);
     }
 
-    /// Push a new ply onto the accumulator stack, and record the attacks the move
-    /// creates and destroys.
+    /// Push a new ply onto the accumulator stack and note the move that leads to it.
+    /// The attacks it creates and destroys are recorded only if the ply is ever
+    /// brought up to date (`move_threats::catch_up`).
     ///
     /// Must be called BEFORE `Position::make_move()` so we can read the
     /// moved and captured pieces from the unmodified board.
@@ -303,10 +304,8 @@ impl Network {
             mv,
             moved_piece,
             captured_piece,
-            old_occ: pos.occupied(),
             queen_flip: queen_flips(pos, mv, moved_piece, captured_piece),
         };
-        move_threats::record(pos, &acc.delta, &mut acc.moved);
     }
 
     /// Push a null move onto the accumulator stack (lazy — no clone).
@@ -386,8 +385,6 @@ impl Network {
             return;
         }
 
-        // The incremental chains, ply by ply from the lowest source: a ply's threat
-        // record is decoded once for both perspectives.
         let first = plans
             .iter()
             .filter_map(|p| match p {
@@ -395,6 +392,23 @@ impl Network {
                 _ => None,
             })
             .min();
+
+        // The threat records the updates below read: those of the chained plies, or
+        // of this ply alone for a block swap. None was made when its move was played,
+        // and none is made twice: both perspectives of a ply become accurate in the
+        // same call, so no later update walks back past it.
+        let pending = match first {
+            Some(first) => Some(first + 1),
+            None if plans.contains(&Plan::BlockSwap) => Some(self.index),
+            None => None,
+        };
+        if let Some(from) = pending {
+            debug_assert!(0 < from && from <= self.index);
+            move_threats::catch_up(pos, &mut self.accumulators[from..=self.index]);
+        }
+
+        // The incremental chains, ply by ply from the lowest source: a ply's threat
+        // record is decoded once for both perspectives.
         if let Some(first) = first {
             let mirrored = [
                 pos.king_sq(Color::White).file() >= 4,
@@ -811,7 +825,6 @@ mod tests {
             mv: Move::new_with_type(Square::G1, Square::H1, MT_CASTLING),
             moved_piece: Piece::WHITE_KING,
             captured_piece: Piece::NONE,
-            old_occ: 0,
             queen_flip: [false; 2],
         };
         assert!(!block_changes(&delta, Color::White));

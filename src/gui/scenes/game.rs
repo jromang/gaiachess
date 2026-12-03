@@ -1610,6 +1610,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{expected} is not legal after {played}"));
         Thought {
             best,
+            score: None,
             ponder: Some(reply),
         }
     }

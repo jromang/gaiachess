@@ -112,6 +112,23 @@ pub unsafe fn widen_i8(a: *const i8) -> [__m256i; 2] {
     ]
 }
 
+/// Two i8 rows, the first minus the second, in the order of [`widen_i8_pair`].
+///
+/// Both rows are biased to u8 (`xor 0x80`) so that they can be the unsigned
+/// operand of `maddubs`, against the byte pair (+1, -1). The biases cancel, and
+/// the difference lies in [-255, 255]: it cannot saturate.
+#[inline(always)]
+pub unsafe fn widen_i8_diff(a: *const i8, b: *const i8) -> [__m256i; 2] {
+    let bias = _mm256_set1_epi8(-128);
+    let signs = _mm256_set1_epi16(-255); // the bytes (+1, -1)
+    let wa = _mm256_xor_si256(_mm256_loadu_si256(a as *const __m256i), bias);
+    let wb = _mm256_xor_si256(_mm256_loadu_si256(b as *const __m256i), bias);
+    [
+        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(wa, wb), signs),
+        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(wa, wb), signs),
+    ]
+}
+
 /// Multiply pairs of adjacent i16 and accumulate into i32.
 /// `result[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1]`
 #[inline(always)]

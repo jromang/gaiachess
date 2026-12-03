@@ -13,7 +13,7 @@ use std::sync::mpsc;
 
 use crate::history::{
     ButterflyHistory, CaptureHistory, ContCorrectionHistory, ContinuationHistory, Countermoves,
-    Killers, PawnHistory, PieceToCorrTable, PieceToTable, SharedCorrectionHistory,
+    EMPTY_PIECE_TO, Killers, PawnHistory, PieceToCorrTable, PieceToTable, SharedCorrectionHistory,
 };
 use crate::largemem::LargeBox;
 use crate::nnue;
@@ -374,7 +374,7 @@ pub struct StackEntry {
     pub played_move: Move,
     pub moved_piece: Piece,
     pub is_capture: bool,
-    pub conthist_ptr: *mut PieceToTable,
+    pub conthist_ptr: *const PieceToTable,
     pub cont_corr_ptr: *mut PieceToCorrTable,
     pub static_eval: i32,
     pub correction_value: i32,
@@ -397,7 +397,7 @@ impl Default for StackEntry {
             played_move: Move::NONE,
             moved_piece: Piece::NONE,
             is_capture: false,
-            conthist_ptr: std::ptr::null_mut(),
+            conthist_ptr: std::ptr::null(),
             cont_corr_ptr: std::ptr::null_mut(),
             static_eval: SCORE_NONE,
             correction_value: 0,
@@ -410,8 +410,9 @@ impl Default for StackEntry {
     }
 }
 
-// SAFETY: Raw pointers in conthist_ptr point into the same thread's
-// ContinuationHistory. Each thread owns its own data; no crossing.
+// SAFETY: conthist_ptr points into the continuation history the thread shares with
+// the other threads of its node, whose entries are atomics, or into the thread's own
+// sentinel; cont_corr_ptr into the thread's own table. Both outlive the stack.
 unsafe impl Send for StackEntry {}
 
 // ============================================================
@@ -532,9 +533,12 @@ pub struct ThreadData {
     /// Quiescence search node counter (diagnostic).
     pub qs_nodes: u64,
     pub history: ButterflyHistory,
-    pub pawn_history: PawnHistory,
+    /// Shared with the other threads of the same node, like `cont_history`.
+    pub pawn_history: Arc<PawnHistory>,
     pub cap_history: CaptureHistory,
-    pub cont_history: ContinuationHistory,
+    /// Shared with the other threads of the same node when the pool holds several
+    /// (see [`ContinuationHistory`]); a thread searching alone owns its tables.
+    pub cont_history: Arc<ContinuationHistory>,
     pub countermoves: Countermoves,
     /// Continuation correction stays per-thread: its entries are the `[piece][to]`
     /// subtable the current line points at, so every thread searching the same
@@ -730,11 +734,27 @@ fn split_node_limit(limits: &SearchLimits, threads: usize) -> Option<SearchLimit
 }
 
 impl ThreadData {
-    /// Create a new thread with the given id. History tables are zeroed,
-    /// position is startpos (will be overwritten in `prepare_search`).
+    /// Create a new thread with the given id. History tables are at their start
+    /// value, position is startpos (will be overwritten in `prepare_search`).
     pub fn new(id: usize) -> Self {
-        let mut sentinel = Box::new([[0i16; Square::NUM]; Piece::NUM]);
-        let sentinel_ptr: *mut PieceToTable = &raw mut *sentinel;
+        let histories = NodeHistories::new(1);
+        // No pool will clear the tables of a thread that searches alone: a start
+        // value other than the zeros they come with is written here.
+        if ContinuationHistory::needs_first_clear() {
+            histories.cont.clear();
+        }
+        if PawnHistory::needs_first_clear() {
+            histories.pawn.clear();
+        }
+        Self::with_shared_histories(id, histories)
+    }
+
+    /// A new thread searching with the given continuation and pawn histories, which
+    /// the pool shares between the threads of a node.
+    pub fn with_shared_histories(id: usize, shared: NodeHistories) -> Self {
+        let NodeHistories { cont: cont_history, pawn: pawn_history } = shared;
+        let sentinel = Box::new(EMPTY_PIECE_TO);
+        let sentinel_ptr: *const PieceToTable = &raw const *sentinel;
         let mut stack = [StackEntry::default(); MAX_PLY + SS_OFFSET + 1];
         for entry in &mut stack {
             entry.conthist_ptr = sentinel_ptr;
@@ -750,9 +770,9 @@ impl ThreadData {
             tb_counter: Arc::new(NodeCounter::default()),
             qs_nodes: 0,
             history: ButterflyHistory::new(),
-            pawn_history: PawnHistory::new(),
+            pawn_history,
             cap_history: CaptureHistory::new(),
-            cont_history: ContinuationHistory::new(),
+            cont_history,
             countermoves: Countermoves::new(),
             cont_correction: ContCorrectionHistory::new(),
             nnue: nnue::Network::new(),
@@ -1131,7 +1151,7 @@ impl ThreadData {
         }
 
         // Reset search stack
-        let sentinel_ptr = &raw mut *self.sentinel_conthist;
+        let sentinel_ptr = &raw const *self.sentinel_conthist;
         for entry in &mut self.stack {
             entry.played_move = Move::NONE;
             entry.moved_piece = Piece::NONE;
@@ -1151,12 +1171,19 @@ impl ThreadData {
         }
     }
 
-    /// Clear all persistent history tables (called on `ucinewgame`).
+    /// Clear all persistent history tables (called on `ucinewgame`), the
+    /// continuation and pawn histories included: for a thread that searches alone.
     pub fn clear_histories(&mut self) {
-        self.history.clear();
-        self.pawn_history.clear();
-        self.cap_history.clear();
+        self.clear_own_histories();
         self.cont_history.clear();
+        self.pawn_history.clear();
+    }
+
+    /// Clear the history tables this thread does not share with others. The pool
+    /// clears the shared continuation and pawn histories by slices, one per thread.
+    pub fn clear_own_histories(&mut self) {
+        self.history.clear();
+        self.cap_history.clear();
         self.countermoves.clear();
         self.cont_correction.clear();
     }
@@ -1186,21 +1213,48 @@ impl ThreadData {
 // ThreadPool
 // ============================================================
 
+/// The history tables the threads of one node share.
+#[derive(Clone)]
+pub struct NodeHistories {
+    pub cont: Arc<ContinuationHistory>,
+    pub pawn: Arc<PawnHistory>,
+}
+
+impl NodeHistories {
+    /// Zeroed tables for a node of `threads` threads.
+    pub fn new(threads: usize) -> Self {
+        debug_assert!(threads > 0, "NodeHistories: zero threads");
+        NodeHistories {
+            cont: Arc::new(ContinuationHistory::new()),
+            pawn: Arc::new(PawnHistory::for_threads(threads)),
+        }
+    }
+}
+
 /// Stack of a search worker: PGO inlining enlarges the search frames. Only reserved.
 const SEARCH_STACK: usize = 32 * 1024 * 1024;
 
 /// Builds `n` threads' data, each on the worker that will search it — pinned to its
 /// node when the pool is bound — so that its tables are first written, and placed,
 /// where it will run. Without workers (one unpinned thread), on the caller.
-fn build_threads(workers: &Workers, n: usize) -> Vec<LargeBox<ThreadData>> {
+///
+/// `shared[i]` holds the histories thread `i` searches with: one set per node,
+/// shared by that node's threads.
+fn build_threads(workers: &Workers, shared: &[NodeHistories]) -> Vec<LargeBox<ThreadData>> {
+    let n = shared.len();
     if workers.is_empty() {
-        return (0..n).map(|i| LargeBox::new(ThreadData::new(i))).collect();
+        return (0..n)
+            .map(|i| LargeBox::new(ThreadData::with_shared_histories(i, shared[i].clone())))
+            .collect();
     }
     debug_assert_eq!(workers.len(), n, "one worker per thread");
     let mut built: Vec<Option<LargeBox<ThreadData>>> = (0..n).map(|_| None).collect();
     workers.scope(|s| {
         for (i, slot) in built.iter_mut().enumerate() {
-            s.run(i, move || *slot = Some(LargeBox::new(ThreadData::new(i))));
+            let tables = shared[i].clone();
+            s.run(i, move || {
+                *slot = Some(LargeBox::new(ThreadData::with_shared_histories(i, tables)))
+            });
         }
     });
     built.into_iter().map(|td| td.expect("every worker built its thread")).collect()
@@ -1380,8 +1434,21 @@ impl ThreadPool {
                 }
             })
             .collect();
+        // Likewise a continuation and a pawn history per node, shared by its threads.
+        let node_tables: Vec<NodeHistories> = (0..nodes)
+            .map(|node| {
+                let count = per_node[node].max(1);
+                if bound {
+                    numa::run_on_node(&numa, node, || NodeHistories::new(count))
+                } else {
+                    NodeHistories::new(count)
+                }
+            })
+            .collect();
+        let tables: Vec<NodeHistories> =
+            thread_node.iter().map(|&node| node_tables[node].clone()).collect();
 
-        self.threads = build_threads(&self.workers, n);
+        self.threads = build_threads(&self.workers, &tables);
         // The thread elected last time may not exist any more.
         self.last_best_idx = 0;
         for (i, td) in self.threads.iter_mut().enumerate() {
@@ -1458,10 +1525,12 @@ impl ThreadPool {
         let shared = &*shared;
         let job = |i: usize, td: &mut ThreadData| {
             if histories {
-                td.clear_histories();
+                td.clear_own_histories();
                 td.new_game();
                 let node = td.numa_node;
                 shared.corr[node].clear_part(node_rank[i], per_node[node]);
+                td.cont_history.clear_part(node_rank[i], per_node[node]);
+                td.pawn_history.clear_part(node_rank[i], per_node[node]);
             }
             if tt {
                 shared.tt.clear_part(rank[i], n);
@@ -1990,10 +2059,10 @@ impl ThreadPool {
         let _ = crate::ttstat::probe(
             &self.shared.tt,
             crate::ttstat::OTHER,
-            pos.key,
-            self.shared.tt.probe(pos.key, 0, pos.halfmove_clock).as_ref(),
+            pos.tt_key(),
+            self.shared.tt.probe(pos.tt_key(), 0, pos.halfmove_clock).as_ref(),
         );
-        let reply = self.shared.tt.probe(pos.key, 0, pos.halfmove_clock)?.mv;
+        let reply = self.shared.tt.probe(pos.tt_key(), 0, pos.halfmove_clock)?.mv;
         movegen::is_playable_table_move(&pos, reply).then_some(reply)
     }
 }
@@ -2790,6 +2859,47 @@ mod pool_tests {
             pool.clear();
             assert_eq!(signature(&mut pool), expected, "the search of {before} leaked");
         }
+    }
+
+    /// The threads of a pool learn in one continuation history, and the pool's clear,
+    /// done by slices, leaves none of it behind.
+    #[test]
+    fn the_threads_of_a_pool_share_one_cleared_continuation_history() {
+        let _guard = crate::skill::lock_level();
+        STOP.store(false, Ordering::Relaxed);
+        PONDER.store(false, Ordering::Relaxed);
+        let mut pool = silent_pool(3);
+        let first = &pool.threads[0].cont_history;
+        assert!(
+            pool.threads
+                .iter()
+                .all(|td| Arc::ptr_eq(&td.cont_history, first)),
+            "a thread has its own continuation history"
+        );
+        let pawn = &pool.threads[0].pawn_history;
+        assert!(
+            pool.threads.iter().all(|td| Arc::ptr_eq(&td.pawn_history, pawn)),
+            "a thread has its own pawn history"
+        );
+        let pos = Position::from_fen(STARTPOS).unwrap();
+        pool.start_search(&pos, SearchLimits::depth(8));
+        let table = Arc::clone(&pool.threads[1].cont_history);
+        let learned = |cap: bool| {
+            (0..12u8).any(|p| {
+                (0..64u8).any(|s| {
+                    let sub = table.subtable_ptr(cap, Piece(p), Square(s));
+                    (0..12u8).any(|q| {
+                        (0..64u8).any(|t| ContinuationHistory::get(sub, Piece(q), Square(t)) != 0)
+                    })
+                })
+            })
+        };
+        assert!(learned(false), "the search learned nothing");
+        let pawn = Arc::clone(&pool.threads[2].pawn_history);
+        assert!(!pawn.is_clear(), "the search learned no pawn history");
+        pool.clear();
+        assert!(!learned(false) && !learned(true), "the clear left entries behind");
+        assert!(pawn.is_clear(), "the clear left pawn history behind");
     }
 
     /// A root without a legal move has nothing to wait for, infinite or not.

@@ -30,11 +30,12 @@ jobs:
           # full text, so the loss happened past the shell. --notes-file round-trips
           # byte for byte.
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          ## What's new in 4.4.4
+          ## What's new in 4.5.0
 
-          - **Stronger search**: move ordering reworked and search parameters retuned.
-            About +20 Elo over 4.4.3 at 2+0.1, in self-play.
-          - Same network as 4.4.3 (`gaianet-t7`).
+          - **The studio**: a second interface, with a path-traced 3D board, live analysis, game review and a position editor, in the new `studio` binaries for Windows and macOS.
+          - **New network** (`gaianet-t7-t8`): the architecture of `gaianet-t7`, trained with a refined recipe.
+          - **Stronger search**: pruning and move ordering refined, more history shared between threads, faster network updates.
+          - **Time management**: cyclic time controls (moves to go) are handled safely with less than a second on the clock.
 
           ## Download
 
@@ -47,6 +48,7 @@ jobs:
           | `universal` | Windows / Linux x86-64 | Any CPU from ~2013 (Intel Haswell+, AMD Zen+) |
           | `compat` | Windows / Linux x86-64 | Any x86-64 CPU (2003+) |
           | `console` | Windows x86-64 | ChessBase GUIs (Fritz, ChessBase...) — same engine as `universal`, without the built-in board |
+          | `studio` | Windows x86-64 / macOS | The studio interface — a path-traced 3D board, analysis, game review — with the same engine as `universal` / `apple-silicon`; needs OpenGL 3.3. On Windows with an NVIDIA RTX card, the board is traced and denoised by OptiX (OpenGL elsewhere, or by choice in Appearance → Renderer) |
           | `neon` | Linux ARM64 | RPi 4+, Graviton... |
           | `android-neon` | Android ARM64 | Android chess GUIs (DroidFish...), Termux |
           | `apple-silicon` | macOS | M1 and later |
@@ -174,7 +176,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # ================================================================
-  # Job 2: Windows x86-64 (NATIVE build on a Windows runner, PGO)
+  # Job 2: Windows x86-64 (NATIVE build on a Windows runner, PGO), studio included
   # ================================================================
   # This job used to cross-compile from Linux, profiling a native Linux build
   # and feeding those profiles to the Windows binary. That never worked: Rust
@@ -233,6 +235,12 @@ jobs:
           curl --fail --retry 3 -L -o "$NET" "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/$(basename $NET)"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The studio's board traced and denoised by OptiX on an NVIDIA card, by OpenGL
+      # elsewhere: nvcc and the OptiX headers, under NVIDIA's licences, fetched at build
+      # time (never in the repository).
+      - name: Fetch nvcc and the OptiX headers (studio)
+        run: ./tools/pgo/fetch-optix.sh "$(cygpath -u "$RUNNER_TEMP")/optix"
 
       - name: Build all x86-64 variants for Windows (native PGO)
         run: |
@@ -435,7 +443,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build macOS Apple Silicon (no PGO)
+      - name: Build macOS Apple Silicon, plain and studio (no PGO)
         run: |
           NET="${{ env.net }}"
           FEATURES="nnue,syzygy,nalimov,gaiatb,online-tb"
@@ -447,12 +455,18 @@ jobs:
           mkdir -p output
           cp target/release/gaiachess output/gaiachess-macos-apple-silicon
 
+          # The same engine with the studio interface (egui, a path-traced 3D board)
+          # in place of the pixel-art board.
+          MODEL="$NET" RUSTFLAGS="-C target-cpu=apple-m1" \
+            cargo build --release --features "$FEATURES,gui-studio"
+          cp target/release/gaiachess output/gaiachess-macos-apple-silicon-studio
+
       - name: Upload binary to release
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          echo "=== Uploading macOS Apple Silicon binary ==="
+          echo "=== Uploading macOS Apple Silicon binaries ==="
           ls -lh output/
-          gh release upload "$TAG" output/gaiachess-macos-apple-silicon --clobber
+          gh release upload "$TAG" output/gaiachess-macos-apple-silicon output/gaiachess-macos-apple-silicon-studio --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

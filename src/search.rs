@@ -11,7 +11,7 @@ use crate::history::{
     CORRHIST_LIMIT, ContCorrectionHistory, ContinuationHistory, CorrKind, stat_bonus, stat_malus,
 };
 use crate::movegen;
-use crate::movepick::{MovePicker, child_key, get_captured_pt, is_quiet};
+use crate::movepick::{MovePicker, child_tt_key, get_captured_pt, is_quiet};
 use crate::nnue;
 use crate::position::Position;
 use crate::skill;
@@ -215,7 +215,7 @@ fn child_eval_rescore(
         if tune::CHILD_EVAL_SKIP_TT() != 0
             && shared
                 .tt
-                .probe(child_key(&td.pos, m, piece), ply as i32 + 1, 0)
+                .probe(child_tt_key(&td.pos, m, piece), ply as i32 + 1, 0)
                 .is_some()
         {
             st!(td, s, s.child_eval[2] += 1;);
@@ -262,7 +262,7 @@ fn child_eval_rescore(
         td.pos.make_move(m);
         let child = if td.pos.checkers == 0 {
             let ev = evaluate_pos(td, false);
-            Some((ev, td.pos.key, td.used_lazy_eval))
+            Some((ev, td.pos.tt_key(), td.used_lazy_eval))
         } else {
             None
         };
@@ -439,7 +439,7 @@ fn update_continuation_histories(
 ) {
     const OFFSETS: [usize; 4] = [1, 2, 4, 6];
     let idx = ply + SS_OFFSET;
-    let mut ptrs = [std::ptr::null_mut(); 4];
+    let mut ptrs = [std::ptr::null(); 4];
     let mut base = 0;
     for (k, &offset) in OFFSETS.iter().enumerate() {
         if idx >= offset {
@@ -463,7 +463,14 @@ fn update_continuation_histories(
             break;
         }
         if !ptrs[k].is_null() {
-            let ch_bonus = if offset >= 4 { bonus / 2 } else { bonus };
+            let weight = match offset {
+                1 => tune::CONTHIST_BONUS_PLY1(),
+                2 => tune::CONTHIST_BONUS_PLY2(),
+                4 => tune::CONTHIST_BONUS_PLY4(),
+                _ => tune::CONTHIST_BONUS_PLY6(),
+            };
+            debug_assert!(bonus.abs() < 1 << 20, "history bonus {bonus} out of range");
+            let ch_bonus = bonus * weight / 1024;
             ContinuationHistory::update_with_base(ptrs[k], piece, to, ch_bonus, base, gravity);
         }
     }
@@ -1293,7 +1300,10 @@ pub fn search(td: &mut ThreadData, shared: &SharedState) {
                     if reports {
                         print_bound_line(td, shared, depth, s, false);
                     }
-                    beta = (alpha + beta) / 2;
+                    // Where beta lands between the old bounds, in 1024ths of the way up
+                // from alpha.
+                let w = tune::ASP_FAIL_LOW_BETA();
+                beta = (alpha * (1024 - w) + beta * w) / 1024;
                     alpha = (s - delta).max(-SCORE_INFINITE);
                     failed_high_cnt = 0;
                 } else if s >= beta {
@@ -1707,6 +1717,14 @@ fn alpha_beta<NT: NodeType>(
     // singular or null-move verification, which searches this same ply again, must
     // leave the calling node's evaluation in place when it returns before evaluating.
 
+    // Leaf node: drop into quiescence. It checks the limits itself on entry, at the
+    // same node count, so checking them here first would do the work twice. At the
+    // last ply the overflow guard below answers instead.
+    if depth <= 0 && ply < MAX_PLY - 1 {
+        qss! { crate::qsstat::call(crate::qsstat::K_LEAF); }
+        return quiescence::<NT>(td, shared, alpha, beta, ply);
+    }
+
     // Check time limits
     td.check_limits(shared);
     if td.should_stop() {
@@ -1721,12 +1739,7 @@ fn alpha_beta<NT: NodeType>(
             evaluate_pos(td, false)
         };
     }
-
-    // Leaf node: drop into quiescence
-    if depth <= 0 {
-        qss! { crate::qsstat::call(crate::qsstat::K_LEAF); }
-        return quiescence::<NT>(td, shared, alpha, beta, ply);
-    }
+    debug_assert!(depth > 0);
 
     td.nodes += 1;
     td.seldepth = td.seldepth.max(ply as i32 + 1);
@@ -1822,7 +1835,7 @@ fn alpha_beta<NT: NodeType>(
     let orig_alpha = alpha;
 
     // Prefetch TT cluster into L1 cache
-    shared.tt.prefetch(td.pos.key);
+    shared.tt.prefetch(td.pos.tt_key());
 
     // TT probe
     let tt_move;
@@ -1839,7 +1852,7 @@ fn alpha_beta<NT: NodeType>(
     st!(td, s, s.tt_probes += 1;);
     if let Some(hit) = shared
         .tt
-        .probe(td.pos.key, ply as i32, td.pos.halfmove_clock)
+        .probe(td.pos.tt_key(), ply as i32, td.pos.halfmove_clock)
     {
         tt_hit = true;
         tt_move = hit.mv;
@@ -1949,7 +1962,7 @@ fn alpha_beta<NT: NodeType>(
         #[cfg(feature = "stats")]
         crate::ttstat::set_origin(crate::ttstat::O_TB, NT::PV);
         shared.tt.store(
-            td.pos.key,
+            td.pos.tt_key(),
             (depth + 6).min(MAX_PLY as i32 - 1),
             SCORE_NONE,
             score,
@@ -1987,7 +2000,7 @@ fn alpha_beta<NT: NodeType>(
         #[cfg(feature = "stats")]
         crate::ttstat::set_origin(crate::ttstat::O_TB, NT::PV);
         shared.tt.store(
-            td.pos.key,
+            td.pos.tt_key(),
             (depth + 6).min(MAX_PLY as i32 - 1),
             SCORE_NONE,
             score,
@@ -2024,7 +2037,7 @@ fn alpha_beta<NT: NodeType>(
         #[cfg(feature = "stats")]
         crate::ttstat::set_origin(crate::ttstat::O_TB, NT::PV);
         shared.tt.store(
-            td.pos.key,
+            td.pos.tt_key(),
             (depth + 6).min(MAX_PLY as i32 - 1),
             SCORE_NONE,
             score,
@@ -2070,7 +2083,7 @@ fn alpha_beta<NT: NodeType>(
             #[cfg(feature = "stats")]
             crate::ttstat::set_origin(crate::ttstat::O_TB, NT::PV);
             shared.tt.store(
-                td.pos.key,
+                td.pos.tt_key(),
                 (depth + 6).min(MAX_PLY as i32 - 1),
                 SCORE_NONE,
                 tb_score,
@@ -2224,7 +2237,7 @@ fn alpha_beta<NT: NodeType>(
             #[cfg(feature = "stats")]
             crate::ttstat::set_origin(crate::ttstat::O_EVAL, NT::PV);
             shared.tt.store(
-                td.pos.key,
+                td.pos.tt_key(),
                 crate::tt::DEPTH_EVAL_ONLY,
                 raw_eval,
                 SCORE_NONE,
@@ -2340,7 +2353,7 @@ fn alpha_beta<NT: NodeType>(
         }
         // Both evals sum large (comfortable position): reduce depth
         if prior_reduction >= tune::HINDSIGHT_DEC_MIN_R()
-            && depth >= 2
+            && depth >= tune::HINDSIGHT_DEC_MIN_DEPTH()
             && ply >= 1
             && td.ss(ply - 1).static_eval != SCORE_NONE
             && static_eval + td.ss(ply - 1).static_eval > tune::HINDSIGHT_DEC_THRESHOLD()
@@ -2419,12 +2432,16 @@ fn alpha_beta<NT: NodeType>(
             }
         && !is_loss_or_unproven(beta)
         && !is_win_or_unproven(eval)
-        && eval - (rfp_mult * (depth - improving as i32)).max(tune::RFP_MIN())
+        && eval
+            - (rfp_mult * (depth * 1024 - tune::RFP_IMPROVING_MUL() * improving as i32) / 1024)
+                .max(tune::RFP_MIN())
             + tune::RFP_OW_BONUS() * opponent_worsening as i32
             >= beta
     {
         st!(td, s, s.rfp.cut[crate::stats::db(depth)] += 1;);
-        let ret = (eval + beta) / 2;
+        // The score returned sits between the eval and beta: beta's share, in 1024ths.
+        let w = tune::RFP_RETURN_BETA();
+        let ret = (eval * (1024 - w) + beta * w) / 1024;
         debug_assert!(
             !is_beyond_eval(ret),
             "RFP: decisive return {ret} from eval {eval}, beta {beta}"
@@ -2519,7 +2536,7 @@ fn alpha_beta<NT: NodeType>(
 
         // Record null move on stack
         {
-            let sentinel_ptr = &raw mut *td.sentinel_conthist;
+            let sentinel_ptr = &raw const *td.sentinel_conthist;
             let se = td.ss_mut(ply);
             se.played_move = Move::NONE;
             se.moved_piece = Piece::NONE;
@@ -2609,6 +2626,25 @@ fn alpha_beta<NT: NodeType>(
         }
     }
 
+    // Internal Iterative Reduction (IIR): without a TT move, move ordering is
+    // degraded — reduce depth by 1. The TT gets populated for future iterations.
+    // Replaces the older IID technique of doing a shallow search first.
+    //
+    // Reference: CPW — Internal Iterative Deepening (predecessor technique)
+    // Follow-PV guard: do not apply the IIR reduction on the predicted PV line
+    //
+    // Decided here, ahead of ProbCut, which changes none of its terms; applied
+    // before or after it according to `IIR_BEFORE_PROBCUT`.
+    let iir = !follow_pv
+        && (NT::PV || cut_node)
+        && depth >= tune::IIR_DEPTH() + tune::IIR_CUTNODE_DEPTH() * cut_node as i32
+        && tt_move == Move::NONE;
+    let iir_before_probcut = tune::IIR_BEFORE_PROBCUT() != 0;
+    if iir && iir_before_probcut {
+        depth -= 1;
+        st!(td, s, s.iir_applied += 1;);
+    }
+
     // ProbCut: forward pruning via shallow search of winning captures.
     // If a capture proves score >= beta + margin at reduced depth, the
     // full-depth search would almost certainly also fail high.
@@ -2621,25 +2657,47 @@ fn alpha_beta<NT: NodeType>(
     // without one, the static eval must reach beta. A quiet TT move is a better
     // refutation than any capture ProbCut would try, so the node is left to it.
     //
+    // An improving node may ask for a lower bound and a shallower confirmation
+    // (`PROBCUT_IMPROVING_MARGIN`, `PROBCUT_IMPROVING_RED`, both neutral at zero),
+    // and a static eval that already reaches beta may count as improving
+    // (`PROBCUT_EVAL_IMPROVING`). The two guards that do not rest on a TT score,
+    // the PV exclusion and the place of the internal iterative reduction are
+    // switches (`PROBCUT_EVAL_GUARD`, `PROBCUT_QUIET_TT_GUARD`, `PROBCUT_PV`,
+    // `IIR_BEFORE_PROBCUT`), all at the value that leaves the search unchanged.
+    //
     // Reference: CPW — [ProbCut](https://www.chessprogramming.org/ProbCut)
-    if !NT::PV
+
+    // In check there is no static eval to compare with beta (and no ProbCut).
+    let pc_improving =
+        improving || (tune::PROBCUT_EVAL_IMPROVING() != 0 && !in_check && static_eval >= beta);
+    let probcut_beta =
+        beta + tune::PROBCUT_MARGIN() - tune::PROBCUT_IMPROVING_MARGIN() * pc_improving as i32;
+    if (!NT::PV || (tune::PROBCUT_PV() != 0 && !NT::ROOT && syzygy_max == SCORE_INFINITE))
         && !in_check
         && excluded == Move::NONE
         && depth >= tune::PROBCUT_MIN_DEPTH()
         && !is_beyond_eval(beta)
         && if tt_score != SCORE_NONE {
-            tt_score >= beta + tune::PROBCUT_MARGIN() && !is_beyond_eval(tt_score)
+            tt_score >= probcut_beta && !is_beyond_eval(tt_score)
         } else {
-            static_eval >= beta
+            tune::PROBCUT_EVAL_GUARD() == 0 || static_eval >= beta
         }
-        && !(tt_move != Move::NONE
+        && !(tune::PROBCUT_QUIET_TT_GUARD() != 0
+            && tt_move != Move::NONE
             && movegen::is_pseudo_legal(&td.pos, tt_move)
             && is_quiet(&td.pos, tt_move))
     {
-        let probcut_beta = beta + tune::PROBCUT_MARGIN();
-        // Depth of the confirmation search, and so of what a cut proves.
-        let pc_depth = (depth - tune::PROBCUT_REDUCTION()).max(1);
-        debug_assert!(pc_depth < depth, "ProbCut verifies at {pc_depth} from depth {depth}");
+        debug_assert!(probcut_beta > beta, "ProbCut bound {probcut_beta} not above beta {beta}");
+        // Depth of the confirmation search, and so of what a cut proves. At zero
+        // (only with `PROBCUT_VERIF_MIN_DEPTH` at 0) the quiescence verdict stands alone.
+        let pc_depth = (depth
+            - tune::PROBCUT_REDUCTION()
+            - tune::PROBCUT_IMPROVING_RED() * pc_improving as i32)
+            .max(tune::PROBCUT_VERIF_MIN_DEPTH());
+        debug_assert!(
+            (0..depth).contains(&pc_depth),
+            "ProbCut verifies at {pc_depth} from depth {depth}"
+        );
         // The gap between the static eval and the ProbCut bound is in search units,
         // the SEE counts centipawns: a capture qualifies when it wins at least that
         // gap converted.
@@ -2683,7 +2741,7 @@ fn alpha_beta<NT: NodeType>(
                 m.to_uci(),
                 ply
             );
-            shared.tt.prefetch(child_key(&td.pos, m, pc_piece));
+            shared.tt.prefetch(child_tt_key(&td.pos, m, pc_piece));
             {
                 // Only noisy moves reach here: the qsearch picker yields captures and
                 // queen promotions, and the TT move is filtered alike.
@@ -2714,7 +2772,7 @@ fn alpha_beta<NT: NodeType>(
                 -quiescence::<NonPv>(td, shared, -probcut_beta, -probcut_beta + 1, ply + 1);
 
             // Pass 2: shallow alpha-beta confirmation
-            if score >= probcut_beta {
+            if score >= probcut_beta && pc_depth > 0 {
                 tr!(td, t, t.mv(ply as u8, m.0, 0, 255, crate::tree::A_PROBCUT_AB, 0, pc_depth););
                 score = -alpha_beta::<NonPv>(
                     td,
@@ -2745,7 +2803,7 @@ fn alpha_beta<NT: NodeType>(
                 #[cfg(feature = "stats")]
                 crate::ttstat::set_origin(crate::ttstat::O_PROBCUT, NT::PV);
                 shared.tt.store(
-                    td.pos.key,
+                    td.pos.tt_key(),
                     pc_depth + 1,
                     raw_eval,
                     score,
@@ -2754,24 +2812,63 @@ fn alpha_beta<NT: NodeType>(
                     ply as i32,
                     tt_pv,
                 );
-                tree_ret!(td, ply, crate::tree::X_PROBCUT, depth, score);
+                // What the cut returns: the score found, less a share of the gap
+                // between the bound and beta. A mate or tablebase score is a proof
+                // and goes back as it is.
+                let cut_score = if is_beyond_eval(score) {
+                    score
+                } else {
+                    score - (probcut_beta - beta) * tune::PROBCUT_RETURN_SUB() / 1024
+                };
+                debug_assert!(
+                    (beta..=score).contains(&cut_score),
+                    "ProbCut returns {cut_score} for a score of {score} and a beta of {beta}"
+                );
+                tree_ret!(td, ply, crate::tree::X_PROBCUT, depth, cut_score);
             }
         }
     }
 
-    // Internal Iterative Reduction (IIR): without a TT move, move ordering is
-    // degraded — reduce depth by 1. The TT gets populated for future iterations.
-    // Replaces the older IID technique of doing a shallow search first.
-    //
-    // Reference: CPW — Internal Iterative Deepening (predecessor technique)
-    // Follow-PV guard: do not apply the IIR reduction on the predicted PV line
-    if !follow_pv
-        && (NT::PV || cut_node)
-        && depth >= tune::IIR_DEPTH() + 2 * cut_node as i32
-        && tt_move == Move::NONE
-    {
+    if iir && !iir_before_probcut {
         depth -= 1;
         st!(td, s, s.iir_applied += 1;);
+    }
+
+    // Small ProbCut: a TT lower bound far above beta, from a search a few plies
+    // shallower, is taken as a cut without a move being tried. No capture is
+    // searched, so it holds in check and in PV nodes as well; the root always
+    // searches its moves, and a singular verification has set the TT move aside,
+    // the very move the bound stands on. A PV node the tablebases cap (a loss
+    // they have only narrowed the window with) is never cut above that cap,
+    // here or by ProbCut.
+    let small_probcut_margin = tune::SMALL_PROBCUT_MARGIN();
+    if small_probcut_margin > 0
+        && !NT::ROOT
+        && syzygy_max == SCORE_INFINITE
+        && excluded == Move::NONE
+        && (tt_bound == Bound::Lower || tt_bound == Bound::Exact)
+        && tt_depth >= depth - tune::SMALL_PROBCUT_DEPTH_GAP()
+        && !is_beyond_eval(beta)
+        && tt_score != SCORE_NONE
+        && !is_beyond_eval(tt_score)
+        && !td.seek_mate
+    {
+        st!(td, s, s.small_probcut.tried[crate::stats::db(depth)] += 1;);
+        let small_probcut_beta = beta + small_probcut_margin;
+        if tt_score >= small_probcut_beta {
+            debug_assert!(
+                !is_beyond_eval(small_probcut_beta),
+                "small ProbCut returns {small_probcut_beta}, not an evaluation"
+            );
+            st!(td, s, s.small_probcut.cut[crate::stats::db(depth)] += 1;);
+            tree_ret!(
+                td,
+                ply,
+                crate::tree::X_SMALL_PROBCUT,
+                depth,
+                small_probcut_beta
+            );
+        }
     }
 
     let stm = td.pos.side_to_move;
@@ -2899,7 +2996,7 @@ fn alpha_beta<NT: NodeType>(
         // the pruning below and make_move have covered the latency.
         shared
             .tt
-            .prefetch(child_key(&td.pos, m, td.pos.board[m.from_sq().index()]));
+            .prefetch(child_tt_key(&td.pos, m, td.pos.board[m.from_sq().index()]));
 
         // At the root, root_moves is also the `go searchmoves` allow-list. Starting at
         // pv_index simultaneously excludes lines already assigned in Multi-PV mode, and
@@ -3022,7 +3119,7 @@ fn alpha_beta<NT: NodeType>(
             && !is_quiet_move
             && picker.in_bad_captures()
             && !is_loss(best_score)
-            && alpha.abs() < 2000
+            && alpha.abs() < tune::BNFP_ALPHA_MAX()
             && (m.move_type() == MT_EN_PASSANT || is_capture(&td.pos, m))
         {
             let ln_mc = LMR_LN[(move_count as usize).min(63)];
@@ -3176,7 +3273,14 @@ fn alpha_beta<NT: NodeType>(
             && !is_loss(best_score)
             && !is_refutation
             && move_count as i32 * 1024
-                >= (depth * depth + tune::LMP_BASE()) / (2 - improving as i32) * 1024
+                >= (depth * depth + tune::LMP_BASE())
+                    * if improving {
+                        tune::LMP_IMPROVING_MUL()
+                    } else {
+                        tune::LMP_NOT_IMPROVING_MUL()
+                    }
+                    / 1024
+                    * 1024
                     + tune::LMP_HIST_MUL() * lmp_history / 1024
                     - 512
             && !move_gives_check(&td.pos)
@@ -3214,37 +3318,46 @@ fn alpha_beta<NT: NodeType>(
         // no better.
         //
         // Reference: CPW — Futility Pruning
+        // The margin also moves with the move's history: a quiet with a good record
+        // is given more room before it is judged futile, a bad one less. The history
+        // term of the reference's futility margin, on a combined history whose bounds
+        // sum to about the reference's.
         if !NT::PV
             && !in_check
             && is_quiet_move
             && !is_loss(best_score)
             && depth <= tune::FP_MAX_DEPTH()
-            && static_eval + tune::FP_COEFF() * depth - tune::FP_BASE() <= alpha
-            && !move_gives_check(&td.pos)
         {
-            let fp_value = static_eval + tune::FP_COEFF() * depth - tune::FP_BASE();
-            if best_score < fp_value {
-                best_score = fp_value;
-            }
-            st!(td, s, s.fp_pruned[crate::stats::db(depth)] += 1;);
-            tr!(td, t, {
-                if t.recording() {
-                    let cat = crate::stats::move_category(&td.pos, m, tt_move, killers, countermove)
-                        as u8;
-                    t.mv(
-                        ply as u8,
-                        m.0,
-                        move_count,
-                        cat,
-                        crate::tree::A_PRUNED_FUTILITY,
-                        fp_value.clamp(-32768, 32767),
-                        0,
-                    );
+            debug_assert!(
+                combined_history.abs() <= 8 * 16384,
+                "futility: combined history {combined_history}"
+            );
+            let fp_hist = tune::FP_HIST_MUL() * combined_history / 1024;
+            let fp_value = static_eval + tune::FP_COEFF() * depth - tune::FP_BASE() + fp_hist;
+            if fp_value <= alpha && !move_gives_check(&td.pos) {
+                if best_score < fp_value {
+                    best_score = fp_value;
                 }
-            });
-            skip_quiets = true;
-            picker.skip_quiet_moves();
-            continue;
+                st!(td, s, s.fp_pruned[crate::stats::db(depth)] += 1;);
+                tr!(td, t, {
+                    if t.recording() {
+                        let cat = crate::stats::move_category(&td.pos, m, tt_move, killers, countermove)
+                            as u8;
+                        t.mv(
+                            ply as u8,
+                            m.0,
+                            move_count,
+                            cat,
+                            crate::tree::A_PRUNED_FUTILITY,
+                            fp_value.clamp(-32768, 32767),
+                            0,
+                        );
+                    }
+                });
+                skip_quiets = true;
+                picker.skip_quiet_moves();
+                continue;
+            }
         }
 
         // Singular extension: test if TT move is significantly better than alternatives
@@ -3257,7 +3370,7 @@ fn alpha_beta<NT: NodeType>(
             && tt_depth >= depth - tune::SE_TT_DEPTH_MARGIN()
             && !is_beyond_eval(tt_score)
             && (tt_bound == Bound::Lower || tt_bound == Bound::Exact)
-            && (ply as i32) < 2 * td.root_depth
+            && (ply as i32) * 1024 < tune::SE_PLY_LIMIT() * td.root_depth
             && !td.seek_mate
         {
             debug_assert!(excluded == Move::NONE, "SE: nested SE");
@@ -3281,8 +3394,12 @@ fn alpha_beta<NT: NodeType>(
                 "SE: se_ttpv_extra negative: {}",
                 se_ttpv_extra
             );
-            let singular_beta = (tt_score - depth - se_ttpv_extra).max(-SCORE_MATE);
-            let singular_depth = (depth - 1) / 2;
+            let singular_beta = (tt_score - tune::SE_BETA_DEPTH() * depth / 128 - se_ttpv_extra)
+                .max(-SCORE_MATE);
+            // A share of the node's depth, cut down to whole plies and kept below it.
+            debug_assert!(depth >= 2, "singular search at depth {depth}");
+            let singular_depth = ((tune::SE_DEPTH_MUL() * depth - tune::SE_DEPTH_SUB()) / 1024)
+                .clamp(1, depth - 1);
 
             st!(td, s, s.se_tried += 1;);
             tr!(td, t, t.mv(ply as u8, m.0, move_count, 255, crate::tree::A_SE_VERIF, 0, singular_depth););
@@ -3316,23 +3433,34 @@ fn alpha_beta<NT: NodeType>(
                 // extensions trigger more easily (corrValAdj-like idea).
                 let corr_adj = correction_value.abs() / tune::SE_CORR_DIV();
                 debug_assert!(corr_adj >= 0, "corr_adj must be non-negative");
-                if !NT::PV
-                    && se_score
-                        < singular_beta
-                            - (tune::SE_DOUBLE_MARGIN() + tune::SE_DOUBLE_DEPTH() * depth / 1024)
-                            + corr_adj
+                // How far below the singular bound the other moves must fall for a
+                // second and a third ply. Each margin has a term for a quiet TT move
+                // and one for PV nodes; the PV terms default to a gap no two scores
+                // have, which keeps a PV node at one ply.
+                let quiet_tt = is_quiet_move as i32;
+                let double_margin = tune::SE_DOUBLE_MARGIN()
+                    + tune::SE_DOUBLE_DEPTH() * depth / 1024
+                    + tune::SE_DOUBLE_QUIET() * quiet_tt
+                    + tune::SE_DOUBLE_PV() * NT::PV as i32
+                    - corr_adj;
+                let triple_margin = tune::SE_TRIPLE_MARGIN()
+                    + tune::SE_TRIPLE_DEPTH() * depth / 1024
+                    + tune::SE_TRIPLE_QUIET() * quiet_tt
+                    + tune::SE_TRIPLE_PV() * NT::PV as i32
+                    + tune::SE_TRIPLE_TTPV() * tt_pv as i32
+                    - corr_adj;
+                if se_score < singular_beta - double_margin
                     && parent_de < tune::SE_MAX_DOUBLE_EXT()
                 {
                     singular_ext = 2;
-                    // SE triple extension without a quiet guard: any move may triple-extend
-                    if se_score
-                        < singular_beta
-                            - (tune::SE_TRIPLE_MARGIN() + tune::SE_TRIPLE_DEPTH() * depth / 1024)
-                            + corr_adj
-                    {
+                    if se_score < singular_beta - triple_margin {
                         singular_ext = 3;
                     }
                 }
+                debug_assert!(
+                    singular_ext == 1 || !NT::PV || tune::SE_DOUBLE_PV() < 2 * SCORE_INFINITE,
+                    "PV node extended {singular_ext} plies past a margin no score reaches"
+                );
             } else if se_score >= beta && !is_beyond_eval(se_score) {
                 // Multi-cut: alternatives also beat beta — prune. A decisive
                 // se_score is a reduced-depth proof, not a softbound: fall
@@ -3341,10 +3469,10 @@ fn alpha_beta<NT: NodeType>(
                 tree_ret!(td, ply, crate::tree::X_SE_MULTICUT, depth, se_score);
             } else if tt_score >= beta {
                 // Not singular, TT fail-high — negative extension
-                singular_ext = -3 + NT::PV as i32;
+                singular_ext = (NT::PV as i32 - tune::SE_NEG_EXT_TT()).min(0);
             } else if cut_node {
                 // Not singular at cut-node — negative extension
-                singular_ext = -2;
+                singular_ext = -tune::SE_NEG_EXT_CUT();
             }
             st!(td, s, {
                 match singular_ext {
@@ -3558,7 +3686,7 @@ fn alpha_beta<NT: NodeType>(
             };
 
             // LMR: centipawn reduction system (1024cp = 1 ply)
-            if depth >= 2 && move_count > 1 {
+            if depth >= tune::LMR_MIN_DEPTH() && move_count > tune::LMR_MIN_MOVE_COUNT() as u32 {
                 debug_assert!(move_count >= 2);
                 debug_assert!(depth >= 2);
 
@@ -3582,7 +3710,9 @@ fn alpha_beta<NT: NodeType>(
                 // the late moves otherwise trailed the iteration by four to eight
                 // plies, and a quiet move that wins only past that depth was never
                 // searched deep enough to fail high (#237).
-                let reduced_depth = (new_depth - r / 1024).clamp(1, max_depth) + NT::PV as i32;
+                let reduced_depth = (new_depth - (r + tune::LMR_ROUND()) / 1024)
+                    .clamp(1, max_depth)
+                    + NT::PV as i32;
                 debug_assert!(reduced_depth >= 1 && reduced_depth <= max_depth + 1);
 
                 // Store reduction in plies for hindsight adjustment in child nodes
@@ -3690,8 +3820,8 @@ fn alpha_beta<NT: NodeType>(
             #[cfg(feature = "stats")]
             {
                 if child_len == 0 {
-                    let probe = shared.tt.probe(td.pos.key, (ply + 1) as i32, td.pos.halfmove_clock);
-                    let _ = crate::ttstat::probe(&shared.tt, crate::ttstat::OTHER, td.pos.key, probe.as_ref());
+                    let probe = shared.tt.probe(td.pos.tt_key(), (ply + 1) as i32, td.pos.halfmove_clock);
+                    let _ = crate::ttstat::probe(&shared.tt, crate::ttstat::OTHER, td.pos.tt_key(), probe.as_ref());
                 }
             }
             let len = if child_len > 0 {
@@ -3699,7 +3829,7 @@ fn alpha_beta<NT: NodeType>(
                 child_len + 1
             } else if let Some(reply) = shared
                 .tt
-                .probe(td.pos.key, (ply + 1) as i32, td.pos.halfmove_clock)
+                .probe(td.pos.tt_key(), (ply + 1) as i32, td.pos.halfmove_clock)
                 .map(|hit| hit.mv)
                 .filter(|&reply| movegen::is_playable_table_move(&td.pos, reply))
             {
@@ -4199,7 +4329,7 @@ fn alpha_beta<NT: NodeType>(
         #[cfg(feature = "stats")]
         tt_telemetry::final_store(td, bound, best_move, tt_move, NT::PV, NT::ROOT);
         shared.tt.store(
-            td.pos.key, depth, raw_eval, best_score, bound, best_move, ply as i32, tt_pv,
+            td.pos.tt_key(), depth, raw_eval, best_score, bound, best_move, ply as i32, tt_pv,
         );
     }
 
@@ -4336,7 +4466,7 @@ fn quiescence<NT: NodeType>(
     });
 
     // Prefetch TT cluster into L1 cache
-    shared.tt.prefetch(td.pos.key);
+    shared.tt.prefetch(td.pos.tt_key());
 
     // TT probe in quiescence: reuse cached scores and eval. At non-PV nodes,
     // a sufficient-depth TT entry can produce an immediate cutoff. At PV nodes,
@@ -4353,7 +4483,7 @@ fn quiescence<NT: NodeType>(
     let tinfo: crate::ttstat::HitInfo;
     if let Some(hit) = shared
         .tt
-        .probe(td.pos.key, ply as i32, td.pos.halfmove_clock)
+        .probe(td.pos.tt_key(), ply as i32, td.pos.halfmove_clock)
     {
         tt_move = hit.mv;
         tt_eval = hit.eval;
@@ -4582,7 +4712,7 @@ fn quiescence<NT: NodeType>(
                 #[cfg(feature = "stats")]
                 crate::ttstat::set_origin(crate::ttstat::O_STANDPAT, NT::PV);
                 shared.tt.store(
-                    td.pos.key,
+                    td.pos.tt_key(),
                     0,
                     eval_for_tt,
                     ret,
@@ -4686,7 +4816,7 @@ fn quiescence<NT: NodeType>(
 
         shared
             .tt
-            .prefetch(child_key(&td.pos, m, td.pos.board[m.from_sq().index()]));
+            .prefetch(child_tt_key(&td.pos, m, td.pos.board[m.from_sq().index()]));
 
         // The same blind spots the main search has (see the move loop there). This is
         // the one that matters most: a beginner who resolved every capture to the end
@@ -4726,6 +4856,7 @@ fn quiescence<NT: NodeType>(
         // Prevents check chain explosion in Q vs Q endgames.
         let is_quiet_move = is_quiet(&td.pos, m);
         if in_check && skip_quiet_evasions && is_quiet_move {
+            debug_assert!(m == tt_move, "qsearch: picker yielded a quiet evasion after the skip: {:?}", m);
             qss! { crate::qsstat::inc(&crate::qsstat::C.evas_skip[0]); }
             continue;
         }
@@ -5015,8 +5146,11 @@ fn quiescence<NT: NodeType>(
 
             // Once any evasion stops losing, capture or not, skip the remaining quiet
             // ones: with no move count limit in check, the only brake on check chains.
-            if in_check && !is_loss(best_score) {
+            if in_check && !is_loss(best_score) && !skip_quiet_evasions {
                 skip_quiet_evasions = true;
+                // The picker stops generating, scoring and yielding the quiet
+                // evasions the loop would skip anyway (bad captures still come).
+                picker.skip_quiet_moves();
             }
 
             // As in the main search: only a move that raised alpha is a best move.
@@ -5194,7 +5328,7 @@ fn quiescence<NT: NodeType>(
     #[cfg(feature = "stats")]
     crate::ttstat::set_origin(crate::ttstat::O_QS, NT::PV);
     shared.tt.store(
-        td.pos.key, 0, eval_for_tt, best_score, bound, best_move, ply as i32, tt_pv,
+        td.pos.tt_key(), 0, eval_for_tt, best_score, bound, best_move, ply as i32, tt_pv,
     );
     qss! {
         let found = crate::qsstat::take_last_store();
@@ -5270,7 +5404,7 @@ mod tt_telemetry {
         beta: i32,
         excluded: Move,
     ) -> HitInfo {
-        let mut info = ts::probe(&shared.tt, ts::MAIN, td.pos.key, hit);
+        let mut info = ts::probe(&shared.tt, ts::MAIN, td.pos.tt_key(), hit);
         let b = ts::bucket(depth);
         inc(&C.main_probe_d[b]);
         if info.hit {
@@ -5394,7 +5528,7 @@ mod tt_telemetry {
         alpha: i32,
         beta: i32,
     ) -> HitInfo {
-        let mut info = ts::probe(&shared.tt, ts::QS, td.pos.key, hit);
+        let mut info = ts::probe(&shared.tt, ts::QS, td.pos.tt_key(), hit);
         let Some(h) = hit else {
             return info;
         };
@@ -5447,7 +5581,7 @@ mod tests {
         let cases = [
             ("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8n", false), // quiet underpromotion
             ("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8r", false),
-            ("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8q", true), // queen promotion
+            ("k7/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7e8q", true), // queen promotion
             ("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1", "e7f8n", true), // underpromotion capturing
             ("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1", "e1d2", false), // quiet
             ("k7/8/8/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5", true),  // capture
@@ -5464,6 +5598,9 @@ mod tests {
         // Noisy but short of the threshold: refused too.
         let pos = Position::from_fen("k7/8/8/3p4/4P3/8/8/4K3 w - - 0 1").unwrap();
         assert_eq!(probcut_tt_move(&pos, legal(&pos, "e4d5"), 500), Move::NONE);
+        // A queen promotion taken back at once (Rxe8, SEE -100) is short of zero.
+        let pos = Position::from_fen("k4r2/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        assert_eq!(probcut_tt_move(&pos, legal(&pos, "e7e8q"), 0), Move::NONE);
         assert_eq!(probcut_tt_move(&pos, Move::NONE, 0), Move::NONE);
     }
 

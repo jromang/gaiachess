@@ -7,7 +7,7 @@ default-members = ["."]
 
 [package]
 name = "gaiachess"
-version = "4.4.4"
+version = "4.5.0"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Jean-François Romang", "David Rabel"]
@@ -37,6 +37,18 @@ gui-core = ["dep:macroquad", "dep:sfxr", "dep:png"]
 # locale, which the browser build gets from the page instead. On Haiku both jobs are
 # done by the native shim (src/gui/haiku_shim.cpp): rodio has no backend there.
 gui = ["gui-core", "dep:rodio", "dep:sys-locale"]
+# The studio interface: an egui window holding a path-traced 3D board (the default view)
+# and a flat 2D one, on OpenGL 3.3 through glow. It sits beside the pixel-art `gui`; a
+# build with both opens the studio. Its window stack is desktop-only, gated below.
+gui-studio = ["dep:eframe", "dep:glutin", "dep:resvg", "dep:miniz_oxide", "dep:rfd", "dep:serde", "dep:sys-locale", "dep:sfxr", "dep:rodio"]
+# The studio's 3D board traced and denoised with OptiX on an NVIDIA card, OpenGL
+# everywhere else (a prototype, #474). Building needs nvcc and NVIDIA's OptiX headers
+# (OPTIX_ROOT, see build.rs); running needs nothing but the driver, loaded when asked
+# for: without it the studio draws as before.
+studio-optix = ["gui-studio"]
+# The console interface: a game against Gaia in a terminal (`gaiachess play`). No
+# dependency; a bare launch at a terminal with no window to open plays in it.
+console = []
 # Progress bars for the long-running commands. Off in a build with no terminal.
 progress = ["dep:indicatif"]
 
@@ -76,6 +88,17 @@ rodio = { version = "0.22.2", optional = true, default-features = false, feature
 # dependencies on any desktop platform; the browser build asks the page instead, so this
 # hangs off `gui` rather than `gui-core`. Haiku reads LC_MESSAGES/LANG itself.
 sys-locale = { version = "0.3", optional = true }
+
+# The studio interface (feature `gui-studio`): egui on glow, so that the 3D board's
+# path tracer stays the GLSL 3.30 it was written in; glutin directly for the headless
+# captures (a surfaceless EGL context, no window); resvg for the 2D pieces, miniz_oxide
+# for the 3D ones (a raw deflate stream); rfd for the open and save dialogs.
+[target.'cfg(not(any(target_os = "haiku", target_arch = "wasm32")))'.dependencies]
+eframe = { version = "0.34", optional = true, default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+glutin = { version = "0.32", optional = true, default-features = false, features = ["egl"] }
+resvg = { version = "0.45", optional = true, default-features = false }
+miniz_oxide = { version = "0.8", optional = true }
+rfd = { version = "0.15", optional = true }
 
 # Sharing the NNUE weights between engine processes (src/shm.rs): memfd, its seals,
 # mmap at a chosen address, madvise, and passing a file descriptor over a Unix socket.

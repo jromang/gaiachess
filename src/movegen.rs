@@ -76,7 +76,7 @@ pub fn generate_captures(pos: &Position, buf: &mut ArrayBuf<ScoredMove, MAX_MOVE
 
     if num_checkers > 1 {
         // Double check: only king captures
-        let mut attacks = king_attacks(ksq) & their_pieces;
+        let mut attacks = king_attacks(ksq) & their_pieces & !pos.threats;
         while attacks != 0 {
             let to = pop_lsb(&mut attacks);
             emit_scored(buf, &mut count, Move::new(ksq, to));
@@ -237,8 +237,9 @@ pub fn generate_captures(pos: &Position, buf: &mut ArrayBuf<ScoredMove, MAX_MOVE
         }
     }
 
-    // King captures
-    let mut attacks = king_attacks(ksq) & their_pieces;
+    // King captures, to squares the opponent does not attack: `pos.threats` holds
+    // them all, our king lifted off the board. The other moves stay pseudo-legal.
+    let mut attacks = king_attacks(ksq) & their_pieces & !pos.threats;
     while attacks != 0 {
         let to = pop_lsb(&mut attacks);
         emit_scored(buf, &mut count, Move::new(ksq, to));
@@ -387,7 +388,9 @@ unsafe fn generate_quiets_with<S: Splat>(
     if num_checkers > 1 {
         // Double check: only king quiet moves
         // SAFETY (every `S` call below): the caller vouches for the instructions of `S`.
-        unsafe { S::moves::<1>(buf, &mut count, ksq, king_attacks(ksq) & empty) };
+        unsafe {
+            S::moves::<1>(buf, &mut count, ksq, king_attacks(ksq) & empty & !pos.threats)
+        };
         return count;
     } else if num_checkers == 1 {
         let checker_sq = lsb(pos.checkers);
@@ -480,8 +483,8 @@ unsafe fn generate_quiets_with<S: Splat>(
         );
     }
 
-    // King quiet moves
-    unsafe { S::moves::<1>(buf, &mut count, ksq, king_attacks(ksq) & empty) };
+    // King quiet moves, to squares the opponent does not attack
+    unsafe { S::moves::<1>(buf, &mut count, ksq, king_attacks(ksq) & empty & !pos.threats) };
 
     // Castling (only when not in check)
     if num_checkers == 0 {
@@ -755,14 +758,14 @@ fn generate_piece_moves(
 }
 
 fn generate_king_moves(
-    _pos: &Position,
+    pos: &Position,
     buf: &mut ArrayBuf<Move, MAX_MOVES>,
     count: &mut usize,
     _us: Color,
     ksq: Square,
     our_pieces: u64,
 ) {
-    let mut attacks = king_attacks(ksq) & !our_pieces;
+    let mut attacks = king_attacks(ksq) & !our_pieces & !pos.threats;
     while attacks != 0 {
         let to = pop_lsb(&mut attacks);
         emit(buf, count, Move::new(ksq, to));

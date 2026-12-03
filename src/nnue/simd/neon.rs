@@ -102,6 +102,18 @@ pub unsafe fn widen_i8(a: *const i8) -> [int16x8_t; 2] {
     [vmovl_s8(vget_low_s8(w)), vmovl_high_s8(w)]
 }
 
+/// Two i8 rows, the first minus the second, by the widening subtracts (`ssubl`,
+/// `ssubl2`), in the order of [`widen_i8_pair`].
+#[inline(always)]
+pub unsafe fn widen_i8_diff(a: *const i8, b: *const i8) -> [int16x8_t; 2] {
+    let wa = vld1q_s8(a);
+    let wb = vld1q_s8(b);
+    [
+        vsubl_s8(vget_low_s8(wa), vget_low_s8(wb)),
+        vsubl_high_s8(wa, wb),
+    ]
+}
+
 /// Multiply pairs of adjacent i16 and accumulate into i32.
 /// `result[i] = a[2i] * b[2i] + a[2i+1] * b[2i+1]`
 ///

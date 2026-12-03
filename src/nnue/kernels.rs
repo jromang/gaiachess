@@ -47,6 +47,28 @@ pub(crate) type CombinedBatchFn = unsafe fn(
     &[u32],
 );
 
+/// "Any number of rows" for the const parameters of the `combined_tiles` kernels.
+#[allow(dead_code)] // unused where no kernel is compiled
+pub(crate) const ANY_ROWS: usize = usize::MAX;
+
+/// `rows` as a slice whose length the compiler knows to be `N`, or as it is when `N`
+/// is [`ANY_ROWS`]: in a kernel instantiated for a fixed number of rows, the loops
+/// over them unfold into a fixed sequence.
+///
+/// # Safety
+/// `rows.len()` must be `N` unless `N` is [`ANY_ROWS`].
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) unsafe fn rows_of_len<const N: usize>(rows: &[u32]) -> &[u32] {
+    if N == ANY_ROWS {
+        rows
+    } else {
+        debug_assert_eq!(rows.len(), N, "kernel instantiated for another number of rows");
+        // SAFETY: the caller dispatched on this length.
+        unsafe { std::slice::from_raw_parts(rows.as_ptr(), N) }
+    }
+}
+
 /// Expands `$body` once per listed index, with `$K` bound to it as a constant.
 ///
 /// A register tile — an array of vectors held across a loop over weight rows —
@@ -68,13 +90,38 @@ macro_rules! unroll {
     };
 }
 
+/// Two i8 rows of one sign, widened and summed by `widen_i8_pair`, applied to a
+/// tile of i16 registers. Each call fills a pair of registers, so the tile is
+/// walked in register pairs, listed by `[$k]` (one entry per pair, see [`unroll`]).
+macro_rules! apply_i8_pair {
+    ($simd:ident, $regs:ident, $a:expr, $b:expr, $op:path, [$($k:literal),+]) => {{
+        let (a, b): (*const i8, *const i8) = ($a, $b);
+        unroll!(K in [$($k),+] {
+            let offset = 2 * K * $simd::I16_LANES;
+            let [lo, hi] = $simd::widen_i8_pair(a.add(offset), b.add(offset));
+            $regs[2 * K] = $op($regs[2 * K], lo);
+            $regs[2 * K + 1] = $op($regs[2 * K + 1], hi);
+        });
+    }};
+}
+
+/// One i8 row alone, through `widen_i8`, applied to a tile of i16 registers.
+macro_rules! apply_i8_single {
+    ($simd:ident, $regs:ident, $a:expr, $op:path, [$($k:literal),+]) => {{
+        let a: *const i8 = $a;
+        unroll!(K in [$($k),+] {
+            let [lo, hi] = $simd::widen_i8(a.add(2 * K * $simd::I16_LANES));
+            $regs[2 * K] = $op($regs[2 * K], lo);
+            $regs[2 * K + 1] = $op($regs[2 * K + 1], hi);
+        });
+    }};
+}
+
 /// Applies i8 weight rows of one sign to a tile of i16 registers.
 ///
 /// Rows go two at a time through `widen_i8_pair`, which widens and sums both in
 /// one go (one shuffle per register for two rows on x86); an odd row out goes
-/// through `widen_i8`. Each call fills a pair of registers, so the tile is
-/// walked in register pairs, listed by `[$k]` (one entry per pair, see
-/// [`unroll`]). The rows are in logical order on every tier: the x86 forms
+/// through `widen_i8`. The rows are in logical order on every tier: the x86 forms
 /// interleave exactly as `packus` does, which lands logical bytes on the
 /// accumulator's packus-ordered lanes.
 ///
@@ -88,20 +135,75 @@ macro_rules! apply_i8_rows {
         for pair in pairs.by_ref() {
             let a = (*$weights.add(pair[0] as usize)).as_ptr().add($base);
             let b = (*$weights.add(pair[1] as usize)).as_ptr().add($base);
-            unroll!(K in [$($k),+] {
-                let offset = 2 * K * $simd::I16_LANES;
-                let [lo, hi] = $simd::widen_i8_pair(a.add(offset), b.add(offset));
-                $regs[2 * K] = $op($regs[2 * K], lo);
-                $regs[2 * K + 1] = $op($regs[2 * K + 1], hi);
-            });
+            apply_i8_pair!($simd, $regs, a, b, $op, [$($k),+]);
         }
         if let [row] = pairs.remainder() {
             let a = (*$weights.add(*row as usize)).as_ptr().add($base);
+            apply_i8_single!($simd, $regs, a, $op, [$($k),+]);
+        }
+    }};
+}
+
+/// Applies the i8 rows of one sign that come from two tables, pairing across
+/// the two, and evaluates to the row left alone (null when the count is even).
+///
+/// The rows of the first table go two at a time; its odd row out pairs with the
+/// first row of the second table. Whatever the two counts, at most one row of
+/// the sign is left, and it is left to the caller: with the odd row of the other
+/// sign it makes one more pair ([`apply_i8_odd`]).
+macro_rules! apply_i8_merged {
+    ($simd:ident, $regs:ident, $first:expr, $first_rows:expr, $second:expr, $second_rows:expr,
+     $base:expr, $op:path, [$($k:literal),+]) => {{
+        debug_assert_eq!(2 * [$($k),+].len(), $regs.len(), "one listed index per register pair");
+        let mut odd: *const i8 = std::ptr::null();
+        let mut pairs = $first_rows.chunks_exact(2);
+        for pair in pairs.by_ref() {
+            let a = (*$first.add(pair[0] as usize)).as_ptr().add($base);
+            let b = (*$first.add(pair[1] as usize)).as_ptr().add($base);
+            apply_i8_pair!($simd, $regs, a, b, $op, [$($k),+]);
+        }
+        let mut rest: &[u32] = $second_rows;
+        if let [row] = pairs.remainder() {
+            let a = (*$first.add(*row as usize)).as_ptr().add($base);
+            if let Some((head, tail)) = rest.split_first() {
+                let b = (*$second.add(*head as usize)).as_ptr().add($base);
+                apply_i8_pair!($simd, $regs, a, b, $op, [$($k),+]);
+                rest = tail;
+            } else {
+                odd = a;
+            }
+        }
+        let mut pairs = rest.chunks_exact(2);
+        for pair in pairs.by_ref() {
+            let a = (*$second.add(pair[0] as usize)).as_ptr().add($base);
+            let b = (*$second.add(pair[1] as usize)).as_ptr().add($base);
+            apply_i8_pair!($simd, $regs, a, b, $op, [$($k),+]);
+        }
+        if let [row] = pairs.remainder() {
+            debug_assert!(odd.is_null(), "an odd first-table row pairs with the second table");
+            odd = (*$second.add(*row as usize)).as_ptr().add($base);
+        }
+        odd
+    }};
+}
+
+/// Applies the rows [`apply_i8_merged`] left alone: an added and a removed row
+/// together as one difference (`widen_i8_diff`, the cost of a pair), either
+/// alone through `widen_i8`. A null pointer is no row.
+macro_rules! apply_i8_odd {
+    ($simd:ident, $regs:ident, $added:expr, $removed:expr, [$($k:literal),+]) => {{
+        let (added, removed): (*const i8, *const i8) = ($added, $removed);
+        if !added.is_null() && !removed.is_null() {
             unroll!(K in [$($k),+] {
-                let [lo, hi] = $simd::widen_i8(a.add(2 * K * $simd::I16_LANES));
-                $regs[2 * K] = $op($regs[2 * K], lo);
-                $regs[2 * K + 1] = $op($regs[2 * K + 1], hi);
+                let offset = 2 * K * $simd::I16_LANES;
+                let [lo, hi] = $simd::widen_i8_diff(added.add(offset), removed.add(offset));
+                $regs[2 * K] = $simd::add_i16($regs[2 * K], lo);
+                $regs[2 * K + 1] = $simd::add_i16($regs[2 * K + 1], hi);
             });
+        } else if !added.is_null() {
+            apply_i8_single!($simd, $regs, added, $simd::add_i16, [$($k),+]);
+        } else if !removed.is_null() {
+            apply_i8_single!($simd, $regs, removed, $simd::sub_i16, [$($k),+]);
         }
     }};
 }
@@ -737,7 +839,13 @@ macro_rules! nnue_kernels {
         /// and stored in `output_acc` (the same pointer twice is allowed). The
         /// accumulator is read and written once.
         ///
-        /// Wrapping i16 as in `threat_batch`: the order of the rows moves no lane.
+        /// Wrapping i16 as in `threat_batch`: neither the order of the rows nor
+        /// which rows are paired moves a lane.
+        ///
+        /// The number of piece-square rows is decided here, once: a move removes one
+        /// or two and adds one or two, and each of the three shapes moves play (a
+        /// quiet move, a capture, castling) has its own copy of the tile loop, where
+        /// the rows are a fixed sequence instead of loops and tests run at every tile.
         $(#[$tf])?
         #[inline]
         #[allow(clippy::too_many_arguments)]
@@ -751,7 +859,41 @@ macro_rules! nnue_kernels {
             adds: &[u32],
             subs: &[u32],
         ) {
+            const ANY: usize = crate::nnue::kernels::ANY_ROWS;
+            match (psq_subs.len(), psq_adds.len()) {
+                (1, 1) => combined_tiles::<1, 1>(
+                    input_acc, output_acc, psq_base, psq_adds, psq_subs, weights_base, adds, subs,
+                ),
+                (2, 1) => combined_tiles::<2, 1>(
+                    input_acc, output_acc, psq_base, psq_adds, psq_subs, weights_base, adds, subs,
+                ),
+                (2, 2) => combined_tiles::<2, 2>(
+                    input_acc, output_acc, psq_base, psq_adds, psq_subs, weights_base, adds, subs,
+                ),
+                _ => combined_tiles::<ANY, ANY>(
+                    input_acc, output_acc, psq_base, psq_adds, psq_subs, weights_base, adds, subs,
+                ),
+            }
+        }
+
+        /// The tile loop of [`combined_batch`] for `NS` piece-square rows removed and
+        /// `NA` added, or for any number of them ([`ANY_ROWS`](crate::nnue::kernels::ANY_ROWS)).
+        $(#[$tf])?
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn combined_tiles<const NS: usize, const NA: usize>(
+            input_acc: *const i16,
+            output_acc: *mut i16,
+            psq_base: *const crate::nnue::network::ThreatRow,
+            psq_adds: &[u32],
+            psq_subs: &[u32],
+            weights_base: *const crate::nnue::network::ThreatRow,
+            adds: &[u32],
+            subs: &[u32],
+        ) {
             debug_assert!(!input_acc.is_null() && !output_acc.is_null());
+            let psq_subs = crate::nnue::kernels::rows_of_len::<NS>(psq_subs);
+            let psq_adds = crate::nnue::kernels::rows_of_len::<NA>(psq_adds);
             const TILE: usize = crate::nnue::kernels::THREAT_REGISTERS;
             const TILE_ELEMS: usize = TILE * simd::I16_LANES;
 
@@ -762,23 +904,24 @@ macro_rules! nnue_kernels {
                     regs[i] = *input_acc.add(base + i * simd::I16_LANES).cast();
                 }
 
+                // The piece-square and threat rows of a sign as one list, then the
+                // odd row of each sign together: a row goes alone only when the
+                // update has an odd number of rows in all.
                 #[cfg(not(target_arch = "aarch64"))]
                 {
-                    apply_i8_rows!(simd, regs, psq_base, base, psq_subs, simd::sub_i16, [0, 1, 2, 3]);
-                    apply_i8_rows!(simd, regs, psq_base, base, psq_adds, simd::add_i16, [0, 1, 2, 3]);
-                    apply_i8_rows!(simd, regs, weights_base, base, subs, simd::sub_i16, [0, 1, 2, 3]);
-                    apply_i8_rows!(simd, regs, weights_base, base, adds, simd::add_i16, [0, 1, 2, 3]);
+                    let removed = apply_i8_merged!(simd, regs, psq_base, psq_subs, weights_base, subs,
+                                                   base, simd::sub_i16, [0, 1, 2, 3]);
+                    let added = apply_i8_merged!(simd, regs, psq_base, psq_adds, weights_base, adds,
+                                                 base, simd::add_i16, [0, 1, 2, 3]);
+                    apply_i8_odd!(simd, regs, added, removed, [0, 1, 2, 3]);
                 }
                 #[cfg(target_arch = "aarch64")]
                 {
-                    apply_i8_rows!(simd, regs, psq_base, base, psq_subs, simd::sub_i16,
-                                   [0, 1, 2, 3, 4, 5, 6, 7]);
-                    apply_i8_rows!(simd, regs, psq_base, base, psq_adds, simd::add_i16,
-                                   [0, 1, 2, 3, 4, 5, 6, 7]);
-                    apply_i8_rows!(simd, regs, weights_base, base, subs, simd::sub_i16,
-                                   [0, 1, 2, 3, 4, 5, 6, 7]);
-                    apply_i8_rows!(simd, regs, weights_base, base, adds, simd::add_i16,
-                                   [0, 1, 2, 3, 4, 5, 6, 7]);
+                    let removed = apply_i8_merged!(simd, regs, psq_base, psq_subs, weights_base, subs,
+                                                   base, simd::sub_i16, [0, 1, 2, 3, 4, 5, 6, 7]);
+                    let added = apply_i8_merged!(simd, regs, psq_base, psq_adds, weights_base, adds,
+                                                 base, simd::add_i16, [0, 1, 2, 3, 4, 5, 6, 7]);
+                    apply_i8_odd!(simd, regs, added, removed, [0, 1, 2, 3, 4, 5, 6, 7]);
                 }
 
                 for (i, r) in regs.into_iter().enumerate() {
@@ -863,6 +1006,10 @@ pub mod threat512 {
 
     /// [`threat_batch`] with the move's piece-square rows (i8) applied in the same
     /// tile pass: one read and one write of the accumulator per update.
+    ///
+    /// Not specialised on the number of piece-square rows as the generic kernel is:
+    /// with two tiles the tests it would save are few, and the copies of the loop
+    /// measured no faster (-0.09 % [-0.24, +0.07] on Zen 4, sixteen layouts).
     #[cfg_attr(
         not(all(target_feature = "avx512f", target_feature = "avx512bw")),
         target_feature(enable = "avx512f,avx512bw")
@@ -1816,13 +1963,17 @@ mod threat_cases {
     }
 
     /// The piece-square rows a move adds and removes: one each, two each, none,
-    /// castling-like.
+    /// castling-like, then the odd counts that leave a row to pair across the
+    /// tables or with the other sign.
     pub fn psq_sets() -> Vec<(Vec<u32>, Vec<u32>)> {
         vec![
             (vec![0], vec![1]),
             (vec![2, 3], vec![4, 0]),
             (vec![], vec![]),
             (vec![1], vec![2, 3]),
+            (vec![4], vec![]),
+            (vec![], vec![2]),
+            (vec![0, 1, 2], vec![3]),
         ]
     }
 

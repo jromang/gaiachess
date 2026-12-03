@@ -37,6 +37,26 @@ in-game menu, `F` turns the board round, `Tab` changes the colour scheme. The me
 sets who plays each side, the level, the clock and the colours; **about** carries the
 credits, the licence and an explanation of what the twenty levels do.
 
+## The studio: a path-traced 3D board
+
+![The studio: a closed Ruy Lopez on the 3D board, three lines of analysis and the score sheet open](docs/studio.jpg)
+
+The **`studio`** binaries, for Windows and macOS, carry a second interface in place of the
+pixel-art one. The board is drawn by a path tracer running on the graphics card — real
+light, soft shadows, polished wood — which refines the picture for a few seconds and then
+stops, so the machine is left alone while you think; a flat 2D board is one click away.
+Turn it round with the right mouse button, zoom with the wheel, choose among seven lighting
+setups.
+
+Besides playing Gaia at any of the twenty levels, with or without a clock, the studio
+**analyses**: up to five lines at once, with arrows on the board and an evaluation bar,
+from a second engine process given every core. A finished game can be **reviewed** — the
+accuracy of each side and of each move, mistakes and blunders marked, the key moments
+picked out on a curve of winning chances. Both sides can be played by hand, any position
+set up in an editor, games saved and opened as PGN. Hints, take-backs, sounds of wood,
+six languages. It needs a graphics card with OpenGL 3.3, which means any from the last
+fifteen years or so; on Linux, build it with `--features gui-studio` (see below).
+
 ## Twenty opponents, not one engine turned down
 
 Levels 1 to 19 run from someone's first game of chess to grandmaster strength, roughly
@@ -122,6 +142,7 @@ neural network, PEXT or AVX2 for move generation — so there is nothing to choo
 | `compat` | Windows / Linux x86-64 | Any x86-64 CPU (2003+) |
 | `neon` | Linux ARM64 | RPi 4+, Graviton... |
 | `apple-silicon` | macOS | M1 and later |
+| `studio` | Windows x86-64 / macOS | The same engine as `universal` / `apple-silicon`, with the [studio](#the-studio-a-path-traced-3d-board) interface (OpenGL 3.3) |
 
 Take **`universal`**. Take `compat` only if `universal` does not start (a CPU older than ~2013):
 same engine, portable code paths — slower search, a scalar network below AVX2 — but the same chess.
@@ -200,6 +221,11 @@ from [Pico Checkmate](https://www.lexaloffle.com/bbs/?tid=31213), a PICO-8 cartr
 **Krystman** (Lazy Devs). See `src/gui/assets/ATTRIBUTION.md` for the full credits and
 licence status of each asset.
 
+The studio's 3D pieces are the Staunton set of [clarkerubber](https://github.com/clarkerubber/Staunton-Pieces)
+(MIT), its 2D pieces those of Colin M.L. Burnett (GPL 2 or later), and its tone mapping is
+[AgX](https://github.com/sobotka/AgX) by Troy Sobotka, as fitted by Benjamin Wrensch (MIT).
+See `src/studio/assets/ATTRIBUTION.md`.
+
 ## Building from source
 
 Requires a Rust toolchain (edition 2024), `clang` (for the Syzygy probing code), `curl`, and a NNUE network file.
@@ -214,7 +240,7 @@ libc. Windows and macOS need nothing extra.
 # Download the default network, the one named by DEFAULT_NET in defaults.conf
 # (all networks: https://huggingface.co/jromanghf/gaiachess-networks)
 curl -L -o nets/gaianet.bin \
-  "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/gaianet-t7.bin"
+  "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/gaianet-t7-t8.bin"
 
 # Build with the network embedded
 MODEL=nets/gaianet.bin RUSTFLAGS="-C target-cpu=native" cargo build --release --features nnue
@@ -222,6 +248,9 @@ MODEL=nets/gaianet.bin RUSTFLAGS="-C target-cpu=native" cargo build --release --
 # Same, without the graphical interface — and without ALSA to link against
 MODEL=nets/gaianet.bin RUSTFLAGS="-C target-cpu=native" cargo build --release \
   --no-default-features --features "nnue,syzygy,gaiatb,online-tb,nalimov"
+
+# The studio interface instead of the pixel-art one (needs OpenGL 3.3 to run)
+MODEL=nets/gaianet.bin RUSTFLAGS="-C target-cpu=native" cargo build --release --features "nnue,gui-studio"
 
 # Fallback build without NNUE (PeSTO evaluation, much weaker)
 cargo build --release

@@ -4,23 +4,22 @@
 //! run there; the engine gets its own deep-stack worker instead.
 
 mod anim;
+// The game, its clocks and its engine are shared with the other front-ends.
+use crate::play::{clock, engine, game};
+// So are the sounds, with the studio.
+use crate::sound::audio;
 mod assets;
-mod audio;
 mod board;
-mod clock;
 mod cursor;
-mod engine;
 mod fb;
 mod font;
-mod game;
 #[cfg(target_os = "haiku")]
 pub mod haiku;
 mod input;
-mod lang;
+pub(crate) mod lang;
 mod loading;
 mod scenes;
 mod scheme;
-mod synth;
 
 /// The rung a game starts on when nobody has picked one.
 pub use engine::DEFAULT_LEVEL;

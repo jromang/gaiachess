@@ -64,6 +64,23 @@ pub fn choice(pos: &Position, analysing: bool) -> Option<Move> {
     decide(pos, crate::skill::level(), analysing, roll())
 }
 
+/// The book move a player's interface draws at full strength, for variety: the whole
+/// book, whatever the level.
+///
+/// For the studio, which wants a full-strength Gaia to open a game differently every
+/// time; never reached from UCI, where full strength keeps out of the book entirely (see
+/// the module's note).
+pub fn variety_choice(pos: &Position) -> Option<Move> {
+    if !ENABLED.load(Ordering::Relaxed) || ply(pos) >= BOOK_DEPTH {
+        return None;
+    }
+    let book = moves(pos.key)?;
+    Some(weighted(book, roll()))
+}
+
+/// How deep the book goes, in plies.
+const BOOK_DEPTH: u32 = 12;
+
 /// The decision itself, with nothing global left in it: the level, the draw and the
 /// position are all handed in, so it can be tested exhaustively.
 fn decide(pos: &Position, level: i32, analysing: bool, roll: u64) -> Option<Move> {
@@ -199,6 +216,19 @@ fn legal(pos: &Position, uci: &str) -> Move {
 mod tests {
     use super::*;
     use crate::skill::{FULL_STRENGTH, MIN_LEVEL};
+
+    #[test]
+    fn the_studio_draws_varied_openings_at_full_strength() {
+        let start = Position::from_fen(STARTPOS).unwrap();
+        let firsts: std::collections::HashSet<u16> = (0..60)
+            .filter_map(|_| variety_choice(&start))
+            .map(|m| m.0)
+            .collect();
+        assert!(firsts.len() >= 3, "several first moves: {}", firsts.len());
+        // Past the book's depth, nothing.
+        let deep = Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 20").unwrap();
+        assert!(variety_choice(&deep).is_none());
+    }
 
     /// The position after a line of moves, played out the way a game would.
     fn after(line: &str) -> Position {

@@ -4,10 +4,10 @@
 // program: no console is created behind the board, and none flashes past on the way to
 // it. The engine is handed the launcher's console back in `win_console`, which must
 // therefore run before a single byte is printed.
-#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, windowed), windows_subsystem = "windows")]
 
 use bpaf::{Bpaf, Parser};
-#[cfg(feature = "gui")]
+#[cfg(play_ui)]
 use std::time::Duration;
 
 // Every module lives in the library, so that the WebAssembly build can put the
@@ -264,6 +264,133 @@ enum Cmd {
         shot_lang: String,
     },
 
+    /// Play Gaia in the terminal
+    #[cfg(feature = "console")]
+    #[bpaf(command)]
+    Play {
+        /// Gaia's level, 1 to 20
+        #[bpaf(long, argument("N"), fallback(gaiachess::play::engine::MAX_LEVEL))]
+        level: u8,
+        /// Play Black
+        #[bpaf(long)]
+        black: bool,
+    },
+
+    /// Start the studio interface: a 3D board, or a 2D one
+    #[cfg(feature = "gui-studio")]
+    #[bpaf(command)]
+    Studio {
+        /// Draw the whole window to a PNG without opening one (development aid)
+        #[bpaf(long, argument("PATH"))]
+        shot: Option<String>,
+        /// Draw only the 3D board to a PNG, at full quality
+        #[bpaf(long, argument("PATH"))]
+        shot_board: Option<String>,
+        /// Draw the window icon's picture to a PNG (development aid)
+        #[bpaf(long, argument("PATH"))]
+        shot_icon: Option<String>,
+        /// Position the game starts from, as a FEN
+        #[bpaf(long, argument("FEN"), fallback(gaiachess::play::game::STARTPOS.to_string()))]
+        shot_fen: String,
+        /// Moves to play before the capture, in UCI notation
+        #[bpaf(long, argument("MOVES"), fallback(String::new()))]
+        shot_moves: String,
+        /// Square to pick before the capture, its moves shown
+        #[bpaf(long, argument("SQUARE"), fallback(String::new()))]
+        shot_select: String,
+        /// Capture the 2D board instead of the 3D one
+        #[bpaf(long)]
+        shot_2d: bool,
+        /// Capture with the new game sheet open
+        #[bpaf(long)]
+        shot_sheet: bool,
+        /// Ask for a hint before the capture
+        #[bpaf(long)]
+        shot_hint: bool,
+        /// Resign before the capture, to show the end of a game
+        #[bpaf(long)]
+        shot_resign: bool,
+        /// Play Black in the capture
+        #[bpaf(long)]
+        shot_black: bool,
+        /// Gaia's level in the capture, 1 to 20
+        #[bpaf(long, argument("N"), fallback(20u8))]
+        shot_level: u8,
+        /// Language of the capture: en, fr, es, de, it or pt
+        #[bpaf(long, argument("TAG"), fallback("en".to_string()))]
+        shot_lang: String,
+        /// Dark theme for the capture
+        #[bpaf(long)]
+        shot_dark: bool,
+        /// Width of the capture, in pixels
+        #[bpaf(long, argument("N"), fallback(1180u32))]
+        shot_width: u32,
+        /// Height of the capture (the size of a board-only one), in pixels
+        #[bpaf(long, argument("N"), fallback(820u32))]
+        shot_height: u32,
+        /// Samples per pixel of the 3D board in the capture
+        #[bpaf(long, argument("N"), fallback(64i32))]
+        shot_samples: i32,
+        /// Lighting of the capture: studio, low_key, high_key, showroom, window, golden_hour, hall
+        #[bpaf(long, argument("ID"), fallback("studio".to_string()))]
+        shot_studio: String,
+        /// Turn of the camera round the board, in radians (board-only capture)
+        #[bpaf(long, argument("RAD"), fallback(0.0f32))]
+        shot_yaw: f32,
+        /// Who traces and denoises the board-only capture: gl, optix-denoise, optix-trace
+        /// or optix (both); OptiX needs a build with the feature studio-optix
+        #[bpaf(long, argument("NAME"), fallback("gl".to_string()))]
+        shot_render: String,
+        /// Frames to run at most before the capture
+        #[bpaf(long, argument("N"), fallback(400u32))]
+        shot_frames: u32,
+        /// Squares to click before the capture, e.g. "e2 e4"
+        #[bpaf(long, argument("SQUARES"), fallback(String::new()))]
+        shot_clicks: String,
+        /// A piece to drag from one square to another before the capture, e.g. "e2 e4"
+        #[bpaf(long, argument("FROM TO"), fallback(String::new()))]
+        shot_drag: String,
+        /// Keep hold of the dragged piece for the capture
+        #[bpaf(long)]
+        shot_hold: bool,
+        /// Fold the moves out at the side for the capture
+        #[bpaf(long)]
+        shot_moves_panel: bool,
+        /// Clock of the capture: 0 none, 1 5+3, 2 10+5, 3 15+10, 4 30+0
+        #[bpaf(long, argument("N"), fallback(0usize))]
+        shot_control: usize,
+        /// Capture with the about box open
+        #[bpaf(long)]
+        shot_about: bool,
+        /// Capture a move halfway through being played out (3D)
+        #[bpaf(long)]
+        shot_midflight: bool,
+        /// Free play from the position, for the capture
+        #[bpaf(long)]
+        shot_free: bool,
+        /// The position editor, for the capture
+        #[bpaf(long)]
+        shot_edit: bool,
+        /// Analysis on, for the capture
+        #[bpaf(long)]
+        shot_analysis: bool,
+        /// Depth the analysis' first line reaches before the capture
+        #[bpaf(long, argument("N"), fallback(14i32))]
+        shot_analysis_depth: i32,
+        /// Review the finished game before the capture
+        #[bpaf(long)]
+        shot_review: bool,
+        /// Moment of the game shown in the capture, in plies from the start
+        #[bpaf(long, argument("PLIES"))]
+        shot_view: Option<usize>,
+        /// Exposure of the 3D picture in the capture, in stops (-2 to 2)
+        #[bpaf(long, argument("STOPS"), fallback(0.0f32))]
+        shot_brightness: f32,
+        /// Ambient light of the 3D picture in the capture (0 to 3, 1 as set)
+        #[bpaf(long, argument("X"), fallback(1.0f32))]
+        shot_ambient: f32,
+    },
+
     /// Dump SPSA tunable parameters
     #[bpaf(command)]
     Spsa {
@@ -276,14 +403,14 @@ enum Cmd {
     #[bpaf(hide)]
     // Only the interface reads what is inside; without it, the mode is still parsed so
     // that the same command line works, and then ignored.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    #[cfg_attr(not(play_ui), allow(dead_code))]
     Uci(#[bpaf(external(uci_mode))] UciMode),
 }
 
 #[derive(Debug, Clone)]
 struct UciMode {
     /// Speak UCI at once, with no detection window and no interface.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    #[cfg_attr(not(play_ui), allow(dead_code))]
     no_gui: bool,
 }
 
@@ -302,7 +429,7 @@ fn uci_mode() -> impl bpaf::Parser<UciMode> {
 ///
 /// Far more than a chess interface needs to say `uci` — it is the first thing they send
 /// — and the wait is only ever paid in full by a player, who then gets the board.
-#[cfg(feature = "gui")]
+#[cfg(play_ui)]
 const PROBE_WINDOW: Duration = Duration::from_secs(2);
 
 /// Whether a window can be opened at all.
@@ -312,7 +439,7 @@ const PROBE_WINDOW: Duration = Duration::from_secs(2);
 /// its life under match managers on machines reached over SSH, where the difference
 /// between "no window" and "no engine" is the whole match.
 #[cfg(all(
-    feature = "gui",
+    windowed,
     unix,
     not(any(target_os = "macos", target_os = "haiku"))
 ))]
@@ -329,9 +456,50 @@ fn display_available() -> bool {
     gui::haiku::display_available()
 }
 
-#[cfg(all(feature = "gui", any(windows, target_os = "macos")))]
+#[cfg(all(windowed, any(windows, target_os = "macos")))]
 fn display_available() -> bool {
     true
+}
+
+/// Whether a bare launch has a way to play here: a window to open, or a terminal on
+/// both ends for the console.
+#[cfg(play_ui)]
+fn can_play_here() -> bool {
+    #[cfg(windowed)]
+    if display_available() {
+        return true;
+    }
+    #[cfg(feature = "console")]
+    {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opens the interface this build has: the studio before the pixel art, either before
+/// the console, which is what is left without a display. `lines` is stdin as the probe
+/// left it, for the console to read on from.
+#[cfg(play_ui)]
+fn open_interface(lines: Option<std::sync::mpsc::Receiver<String>>) {
+    init_cpu_dispatch();
+    #[cfg(windowed)]
+    if display_available() {
+        drop(lines);
+        #[cfg(feature = "gui-studio")]
+        if let Err(e) = studio::run() {
+            eprintln!("studio: {e}");
+        }
+        #[cfg(all(feature = "gui", not(feature = "gui-studio")))]
+        gui::run(None);
+        return;
+    }
+    #[cfg(feature = "console")]
+    console::run(gaiachess::play::engine::MAX_LEVEL, false, lines);
+    #[cfg(not(feature = "console"))]
+    drop(lines);
 }
 
 /// What the interface probe already took off stdin, if it ran at all.
@@ -367,7 +535,7 @@ fn main() {
 
     // Before the command line is even parsed: a GUI-subsystem program starts out with no
     // console, and `--help` and `--version` are printed by the parser itself.
-    #[cfg(all(windows, feature = "gui"))]
+    #[cfg(all(windows, windowed))]
     win_console::attach_parent_console();
 
     let cmd = cmd().run();
@@ -415,24 +583,128 @@ fn main() {
         return;
     }
 
+    #[cfg(feature = "console")]
+    if let Cmd::Play { level, black } = &cmd {
+        init_cpu_dispatch();
+        console::run(*level, *black, None);
+        return;
+    }
+
+    #[cfg(feature = "gui-studio")]
+    if let Cmd::Studio {
+        shot,
+        shot_board,
+        shot_icon,
+        shot_fen,
+        shot_moves,
+        shot_select,
+        shot_2d,
+        shot_sheet,
+        shot_hint,
+        shot_resign,
+        shot_black,
+        shot_level,
+        shot_lang,
+        shot_dark,
+        shot_width,
+        shot_height,
+        shot_samples,
+        shot_studio,
+        shot_yaw,
+        shot_render,
+        shot_frames,
+        shot_clicks,
+        shot_drag,
+        shot_hold,
+        shot_moves_panel,
+        shot_control,
+        shot_about,
+        shot_midflight,
+        shot_free,
+        shot_edit,
+        shot_analysis,
+        shot_analysis_depth,
+        shot_review,
+        shot_view,
+        shot_brightness,
+        shot_ambient,
+    } = &cmd
+    {
+        init_cpu_dispatch();
+        let result = if let Some(path) = shot_icon {
+            gaiachess::studio::shot::icon(path, *shot_height as i32, *shot_samples)
+        } else if let Some(path) = shot_board {
+            gaiachess::studio::shot::board3d(
+                path,
+                shot_fen,
+                *shot_height as i32,
+                *shot_samples,
+                shot_studio,
+                *shot_yaw,
+                shot_render,
+            )
+        } else if let Some(path) = shot {
+            gaiachess::studio::shot::app(&gaiachess::studio::shot::AppShot {
+                path,
+                width: *shot_width,
+                height: *shot_height,
+                fen: shot_fen,
+                moves: shot_moves,
+                select: shot_select,
+                flat: *shot_2d,
+                sheet: *shot_sheet,
+                hint: *shot_hint,
+                resign: *shot_resign,
+                black: *shot_black,
+                level: *shot_level,
+                lang: shot_lang,
+                dark: *shot_dark,
+                studio: shot_studio,
+                samples: *shot_samples,
+                frames: *shot_frames,
+                clicks: shot_clicks,
+                drag: shot_drag,
+                hold: *shot_hold,
+                moves_panel: *shot_moves_panel,
+                control: *shot_control,
+                about: *shot_about,
+                midflight: *shot_midflight,
+                free: *shot_free,
+                edit: *shot_edit,
+                analysis: *shot_analysis,
+                analysis_depth: *shot_analysis_depth,
+                review: *shot_review,
+                view: *shot_view,
+                brightness: *shot_brightness,
+                ambient: *shot_ambient,
+            })
+        } else {
+            gaiachess::studio::run()
+        };
+        if let Err(e) = result {
+            eprintln!("studio: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     #[allow(unused_mut)]
     let mut stdin = ProbedStdin::default();
 
     // A bare launch is ambiguous: either something is about to drive the engine over
     // stdin, or a player has started the game. Listen briefly and let the silence
     // decide.
-    #[cfg(feature = "gui")]
+    #[cfg(play_ui)]
     if let Cmd::Uci(mode) = &cmd
         && !mode.no_gui
-        && display_available()
+        && can_play_here()
     {
         // No input channel of any kind — started from the desktop, with neither a console
         // nor a launcher behind us. Nothing will ever speak the protocol on this one, so
         // listening for it would do nothing but keep a player waiting.
-        #[cfg(windows)]
+        #[cfg(all(windows, windowed))]
         if !win_console::stdin_is_readable() {
-            init_cpu_dispatch();
-            gui::run(None);
+            open_interface(None);
             return;
         }
 
@@ -461,9 +733,7 @@ fn main() {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                drop(rx);
-                init_cpu_dispatch();
-                gui::run(None);
+                open_interface(Some(rx));
                 return;
             }
         }
@@ -778,6 +1048,12 @@ fn real_main(cmd: Cmd, stdin: ProbedStdin) {
             if cfg!(feature = "gui") {
                 features.push("GUI");
             }
+            if cfg!(feature = "gui-studio") {
+                features.push("Studio");
+            }
+            if cfg!(feature = "console") {
+                features.push("Console");
+            }
             if features.is_empty() {
                 features.push("none");
             }
@@ -790,6 +1066,10 @@ fn real_main(cmd: Cmd, stdin: ProbedStdin) {
         }
         #[cfg(feature = "gui")]
         Cmd::Gui { .. } => unreachable!("the gui command is dispatched from main()"),
+        #[cfg(feature = "gui-studio")]
+        Cmd::Studio { .. } => unreachable!("the studio command is dispatched from main()"),
+        #[cfg(feature = "console")]
+        Cmd::Play { .. } => unreachable!("the play command is dispatched from main()"),
         Cmd::Spsa { json } => {
             #[cfg(feature = "spsa")]
             {

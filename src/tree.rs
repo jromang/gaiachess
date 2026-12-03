@@ -24,7 +24,7 @@
 //!
 //! File layout: header (magic, options, FEN, meta JSON) + records + 16-byte
 //! footer (record count + truncation flag). All integers little-endian.
-//! The enum values below are a contract with `tools/treescope/gtree.py` —
+//! The enum values below are a contract with `tools/gaiatools/src/gaiatools/treescope/gtree.py` —
 //! never renumber, only append.
 
 // ─── Record tags ────────────────────────────────────────────────────────────
@@ -98,6 +98,7 @@ pub const X_QS_TT_CUTOFF: u8 = 20;
 pub const X_QS_MATE_DISTANCE: u8 = 21;
 pub const X_QS_MATED: u8 = 22;
 pub const X_QS_NORMAL: u8 = 23;
+pub const X_SMALL_PROBCUT: u8 = 24;
 
 /// Run `$body` with `$t` bound to the active recorder, if any.
 /// Compiles to nothing without the `tree` feature; arguments must never
@@ -420,7 +421,7 @@ mod imp {
     mod tests {
         use super::*;
 
-        /// Golden bytes: the binary contract with tools/treescope/gtree.py.
+        /// Golden bytes: the binary contract with tools/gaiatools/src/gaiatools/treescope/gtree.py.
         /// If this test needs updating, bump VERSION and update the parser.
         #[test]
         fn test_golden_records() {

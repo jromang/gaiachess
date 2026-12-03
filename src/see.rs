@@ -1,7 +1,10 @@
 //! [Static Exchange Evaluation](https://www.chessprogramming.org/Static_Exchange_Evaluation)
 //! using the swap algorithm.
 
-use crate::bitboard::{attackers_to, between_bb, bishop_attacks, both_attacks, more_than_one, pop_lsb, rook_attacks};
+use crate::bitboard::{
+    attackers_to, between_bb, bishop_attacks, both_attacks, empty_board_rays, more_than_one,
+    pop_lsb, rook_attacks,
+};
 use crate::position::Position;
 use crate::types::*;
 
@@ -14,10 +17,15 @@ fn king_blockers(pos: &Position, us: Color) -> (u64, u64) {
     let them = !us;
     let occ = pos.occupancies[2];
     let queens = pos.pieces[Piece::new(PieceType::Queen, them).index()];
-    let mut snipers = (bishop_attacks(ksq, 0)
+    let (diagonals, straights) = empty_board_rays(ksq);
+    debug_assert_eq!(
+        (diagonals, straights),
+        (bishop_attacks(ksq, 0), rook_attacks(ksq, 0)),
+        "empty-board rays of {ksq:?} differ from the slider tables"
+    );
+    let mut snipers = (diagonals
         & (pos.pieces[Piece::new(PieceType::Bishop, them).index()] | queens))
-        | (rook_attacks(ksq, 0)
-            & (pos.pieces[Piece::new(PieceType::Rook, them).index()] | queens));
+        | (straights & (pos.pieces[Piece::new(PieceType::Rook, them).index()] | queens));
     let (mut blockers, mut pinners) = (0u64, 0u64);
     while snipers != 0 {
         let sniper = pop_lsb(&mut snipers);
@@ -74,14 +82,18 @@ pub fn see(pos: &Position, m: Move, threshold: i32) -> bool {
         m.to_uci()
     );
 
-    // Castling and promotions are almost always good — skip SEE.
-    // En passant is not: it is a plain pawn-takes-pawn exchange whose victim sits
-    // behind the target square, so it is resolved below like any capture. Letting it
-    // through unconditionally made it pass any threshold, however far above the one
+    // Castling is not resolved: it passes as an even exchange, a threshold of zero or
+    // below and nothing above. Promotions are resolved below: the pawn gains what it
+    // becomes, and that piece is the one the exchange then puts at stake. Passing both
+    // whatever the threshold let a promotion whose queen is taken back at once through
+    // the SEE pruning, the ProbCut threshold and the good-capture split.
+    // En passant is resolved too: it is a plain pawn-takes-pawn exchange whose victim
+    // sits behind the target square, so it is handled below like any capture. Letting
+    // it through unconditionally made it pass any threshold, however far above the one
     // pawn it can win (a ProbCut threshold of 156 among others).
     let mt = m.move_type();
-    if mt != MT_NORMAL && mt != MT_EN_PASSANT {
-        return true;
+    if mt == MT_CASTLING {
+        return threshold <= 0;
     }
 
     let from = m.from_sq();
@@ -128,13 +140,33 @@ pub fn see(pos: &Position, m: Move, threshold: i32) -> bool {
         return captured_val >= threshold;
     }
 
-    let mut v = captured_val - threshold;
+    // A promotion adds what the pawn becomes to what it takes, and leaves that piece,
+    // not the pawn, on the target square for the other side to take.
+    let (promo_gain, moving_pt) = if mt == MT_PROMOTION {
+        let promoted = m.promo_type();
+        debug_assert!(
+            matches!(
+                promoted,
+                PieceType::Knight | PieceType::Bishop | PieceType::Rook | PieceType::Queen
+            ),
+            "SEE: {} promotes to {:?}",
+            m.to_uci(),
+            promoted
+        );
+        (
+            SEE_VALUE[promoted as usize] - SEE_VALUE[PieceType::Pawn as usize],
+            promoted,
+        )
+    } else {
+        (0, pos.board[from.index()].piece_type())
+    };
+
+    let mut v = captured_val + promo_gain - threshold;
     if v < 0 {
         return false;
     }
 
     // Worst case: we lose our piece
-    let moving_pt = pos.board[from.index()].piece_type();
     v = SEE_VALUE[moving_pt as usize] - v;
     if v <= 0 {
         return true;
@@ -361,20 +393,40 @@ mod tests {
         ));
     }
 
+    fn promotion(from: &str, to: &str, pt: PieceType) -> Move {
+        Move::new_promotion(
+            Square::from_string(from).unwrap(),
+            Square::from_string(to).unwrap(),
+            pt,
+        )
+    }
+
+    /// A promotion gains what the pawn becomes, and the piece left on the square is
+    /// the promoted one: a8=Q taken back by Rxa8 loses 900 for 800, -100.
     #[test]
-    fn test_see_promotion_always_true() {
-        // Promotions always return true (non-MT_NORMAL)
-        let pos = Position::from_fen("4k3/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
-        let m = Move::new_promotion(
-            Square::from_string("e7").unwrap(),
-            Square::from_string("e8").unwrap(),
-            PieceType::Queen,
-        );
-        assert!(see(&pos, m, 0));
+    fn a_promotion_puts_the_promoted_piece_at_stake() {
+        let pos = Position::from_fen("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let m = promotion("a7", "a8", PieceType::Queen);
+        assert!(see(&pos, m, -100));
+        assert!(!see(&pos, m, -99));
+        assert!(!see(&pos, m, 0));
+    }
+
+    /// bxa8=Q with nothing to take back wins the rook and the promotion, 500 + 800;
+    /// bxa8=N wins the rook and 220.
+    #[test]
+    fn a_capturing_promotion_adds_the_promotion_to_the_victim() {
+        let pos = Position::from_fen("r3k3/1P6/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let queen = promotion("b7", "a8", PieceType::Queen);
+        assert!(see(&pos, queen, 1300));
+        assert!(!see(&pos, queen, 1301));
+        let knight = promotion("b7", "a8", PieceType::Knight);
+        assert!(see(&pos, knight, 720));
+        assert!(!see(&pos, knight, 721));
     }
 
     #[test]
-    fn test_see_castling_always_true() {
+    fn castling_passes_as_an_even_exchange() {
         let pos = Position::from_fen("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1").unwrap();
         let m = Move::new_with_type(
             Square::from_string("e1").unwrap(),
@@ -382,6 +434,7 @@ mod tests {
             MT_CASTLING,
         );
         assert!(see(&pos, m, 0));
+        assert!(!see(&pos, m, 1));
     }
 
     #[test]
