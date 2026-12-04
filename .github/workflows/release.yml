@@ -30,12 +30,10 @@ jobs:
           # full text, so the loss happened past the shell. --notes-file round-trips
           # byte for byte.
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          ## What's new in 4.5.0
+          ## What's new in 4.5.1
 
-          - **The studio**: a second interface, with a path-traced 3D board, live analysis, game review and a position editor, in the new `studio` binaries for Windows and macOS.
-          - **New network** (`gaianet-t7-t8`): the architecture of `gaianet-t7`, trained with a refined recipe.
-          - **Stronger search**: pruning and move ordering refined, more history shared between threads, faster network updates.
-          - **Time management**: cyclic time controls (moves to go) are handled safely with less than a second on the clock.
+          - **Windows studio**: it no longer crashes at startup with "thread 'main' has overflowed its stack".
+          - Same engine and network as 4.5.0 (`gaianet-t7-t8`): the 4.5.0 notes describe the studio, the new network and the search changes.
 
           ## Download
 

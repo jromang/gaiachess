@@ -191,6 +191,22 @@ fn main() {
         println!("cargo:rerun-if-changed={icon_path}");
     }
 
+    // Windows main-thread stack
+    // The interfaces own the real main thread (platform event loops run nowhere else)
+    // and set a game up on it: a `Position` holds its history inline, about 100 KB, and
+    // starting the studio copies it several times over. Windows gives the main thread
+    // the stack the executable asks for, 1 MB by default with MSVC and 2 MB with mingw,
+    // and the studio overflowed the MSVC one at startup. 8 MB is what Linux and macOS
+    // give; it costs only address space, the pages being committed as they are touched.
+    if target_os == "windows" {
+        const MAIN_STACK: usize = 8 * 1024 * 1024;
+        match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:{MAIN_STACK}"),
+            Ok("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,{MAIN_STACK}"),
+            _ => {}
+        }
+    }
+
     // Rust compiler version
     if let Ok(out) = std::process::Command::new("rustc")
         .arg("--version")
