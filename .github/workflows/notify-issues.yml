@@ -1,0 +1,47 @@
+# A push notification on the maintainer's phone when someone else opens an issue.
+#
+# The notification is sent by Pushover's API (https://pushover.net/api). The repository's secrets
+# NOTIFY_APP_TOKEN (the token of the Pushover application that sends it) and NOTIFY_USER_KEY (the
+# user key of the account that receives it) are set by hand: without them the job fails, and
+# nothing else depends on it. A run by hand (Actions, "Run workflow") sends a test notification.
+name: Notify new issues
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    # Neither the owner's own issues nor bots'.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.user.login != github.repository_owner && github.event.issue.user.type != 'Bot')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send the notification
+        # The issue's title and body are anyone's text: they reach the shell through the
+        # environment only, never as an expression in the script.
+        env:
+          APP_TOKEN: ${{ secrets.NOTIFY_APP_TOKEN }}
+          USER_KEY: ${{ secrets.NOTIFY_USER_KEY }}
+          REPO: ${{ github.event.repository.name }}
+          NUMBER: ${{ github.event.issue.number }}
+          TITLE: ${{ github.event.issue.title || 'test notification' }}
+          AUTHOR: ${{ github.event.issue.user.login || github.actor }}
+          BODY: ${{ github.event.issue.body || 'sent by hand from the Actions tab' }}
+          URL: ${{ github.event.issue.html_url || format('{0}/{1}/issues', github.server_url, github.repository) }}
+        run: |
+          title="$REPO${NUMBER:+ #$NUMBER}: $TITLE"
+          message="$AUTHOR: $BODY"
+          # The API's limits: 250 characters of title, 1024 of message.
+          curl -sS --fail-with-body --retry 3 https://api.pushover.net/1/messages.json \
+            --form-string "token=$APP_TOKEN" \
+            --form-string "user=$USER_KEY" \
+            --form-string "title=${title:0:250}" \
+            --form-string "message=${message:0:1000}" \
+            --form-string "url=$URL" \
+            --form-string "url_title=Open the issue"
