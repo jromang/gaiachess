@@ -28,7 +28,8 @@ pub fn print(_tt: &crate::tt::TT) {}
 mod imp {
     use std::cell::Cell;
     use std::fmt::Write;
-    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+    use crate::atomic64::AtomicU64;
 
     use crate::tt::{Bound, TT, TTHit};
 

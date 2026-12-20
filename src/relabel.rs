@@ -39,7 +39,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::atomic64::AtomicU64;
 use std::time::Instant;
 
 use viriformat::dataformat::Game;

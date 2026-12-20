@@ -7,7 +7,8 @@
 //! are per-thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use crate::atomic64::AtomicU64;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
@@ -16,11 +17,18 @@ use crate::history::{
     EMPTY_PIECE_TO, Killers, PawnHistory, PieceToCorrTable, PieceToTable, SharedCorrectionHistory,
 };
 use crate::largemem::LargeBox;
-use crate::nnue;
+use crate::net as nnue;
 use crate::numa::{self, NumaConfig, NumaPolicy};
 
 /// Upper bound of the UCI `Threads` option.
 pub const MAX_THREADS: usize = 1024;
+
+/// The currline reporter's stack. It only formats `info currline` lines; on a machine whose
+/// thread stacks are real memory (`embedded`, FreeRTOS on the ESP32-P4) it gets a small one.
+#[cfg(not(feature = "embedded"))]
+const REPORTER_STACK: usize = 1024 * 1024;
+#[cfg(feature = "embedded")]
+const REPORTER_STACK: usize = 64 * 1024;
 
 /// Global stop flag, accessible from any thread (stdin reader, search, etc.).
 ///
@@ -506,6 +514,54 @@ impl SharedState {
 }
 
 // ============================================================
+// Search-tree sampling
+// ============================================================
+
+/// The positions a search evaluates with the network, sampled at random: training
+/// positions from inside the tree, which the network is asked about far more often
+/// than about the positions of a game (`tools/tree-sample`).
+#[cfg(feature = "datagen")]
+pub struct TreeSampler {
+    /// xorshift64* state.
+    state: u64,
+    /// An evaluation is kept when the next draw falls under this.
+    threshold: u64,
+    /// The positions kept since the caller last took them, as FEN.
+    pub kept: Vec<String>,
+    /// Evaluations seen since the sampler was made.
+    pub offered: u64,
+}
+
+#[cfg(feature = "datagen")]
+impl TreeSampler {
+    /// `rate` is the share of the evaluations to keep, in `(0, 1]`.
+    pub fn new(seed: u64, rate: f64) -> Self {
+        debug_assert!(rate > 0.0 && rate <= 1.0, "sampling rate {rate}");
+        TreeSampler {
+            // A xorshift state must not be zero.
+            state: seed | 1,
+            threshold: (rate * u64::MAX as f64) as u64,
+            kept: Vec::new(),
+            offered: 0,
+        }
+    }
+
+    /// Called for every position the network has just evaluated.
+    #[inline]
+    pub fn offer(&mut self, pos: &Position) {
+        self.offered += 1;
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        if x.wrapping_mul(0x2545_F491_4F6C_DD1D) < self.threshold {
+            self.kept.push(pos.to_fen());
+        }
+    }
+}
+
+// ============================================================
 // ThreadData
 // ============================================================
 
@@ -524,6 +580,9 @@ pub struct ThreadData {
     /// output — a graphical interface driving the engine in-process — sets this rather
     /// than taking a helper's id, which would silently cost it the time management too.
     pub silent: bool,
+    /// Samples the positions this thread's searches evaluate; `None` in play.
+    #[cfg(feature = "datagen")]
+    pub tree_sampler: Option<TreeSampler>,
     pub pos: Position,
     pub nodes: u64,
     /// `nodes`, published every 512 nodes for readers on other threads.
@@ -808,6 +867,8 @@ impl ThreadData {
             #[cfg(feature = "syzygy")]
             tb_config: TbConfig::default(),
             datagen_mode: false,
+            #[cfg(feature = "datagen")]
+            tree_sampler: None,
             original_time_adjust: TIME_ADJUST_UNSET,
             best_previous_score: SCORE_NONE,
             best_previous_avg_score: SCORE_NONE,
@@ -1294,9 +1355,19 @@ pub struct ThreadPool {
 
 impl ThreadPool {
     /// Create a new thread pool.
+    ///
+    /// Under `embedded` the transposition table is allocated once, last, after the
+    /// threads' data: the pool is laid out on a table of one cluster, which the layout
+    /// keeps, and the table of `hash_mb` replaces it at the end. On a small machine's
+    /// heap, a table allocated first, then released after the threads' data for a
+    /// fresh one, left a hole of exactly its size that the aligned fresh table could not
+    /// use: building the pool took room for two tables.
     pub fn new(num_threads: usize, hash_mb: usize) -> Self {
         let mut pool = ThreadPool {
+            #[cfg(not(feature = "embedded"))]
             shared: SharedState::new(hash_mb, 1),
+            #[cfg(feature = "embedded")]
+            shared: SharedState::new(0, 1),
             threads: Vec::new(),
             multi_pv: 1,
             last_best_idx: 0,
@@ -1305,14 +1376,18 @@ impl ThreadPool {
             bound: false,
             depth_limited: false,
             workers: Workers::none(),
-            reporter: Arc::new(Workers::spawn(1, 1024 * 1024, "uci-currline")),
+            reporter: Arc::new(Workers::spawn(1, REPORTER_STACK, "uci-currline")),
         };
         pool.rebuild(num_threads);
+        // Fresh from the allocator, hence already empty: no clear writes it again.
+        #[cfg(feature = "embedded")]
+        pool.reallocate_tt(hash_mb.max(1));
         pool
     }
 
     /// Change the number of search threads. Every thread starts afresh and the
-    /// transposition table is reallocated, so that its pages follow the threads.
+    /// transposition table is reallocated, so that its pages follow the threads (under
+    /// `embedded`, cleared in place).
     ///
     /// The count already in service changes nothing: a match runner sends every option
     /// again before each game, and the `ucinewgame` behind them clears what a rebuild
@@ -1340,6 +1415,9 @@ impl ThreadPool {
             return;
         }
         self.reallocate_tt(mb);
+        // A fresh table is empty already: the clear places its pages on the threads'
+        // nodes. A small machine has none, and the clear would only write it again.
+        #[cfg(not(feature = "embedded"))]
         self.parallel_clear(true, false);
     }
 
@@ -1478,8 +1556,16 @@ impl ThreadPool {
         self.bound = bound;
         nnue::replicate(if bound { Some(&self.numa) } else { None });
 
-        let mb = self.shared.tt.size_mb().max(1);
-        self.reallocate_tt(mb);
+        // A fresh table, whose pages the clear below places on the threads' nodes.
+        // Under `embedded` the table in place is kept and cleared: a small machine has
+        // neither memory nodes nor giga pages, and the table released before its fresh
+        // one is allocated would leave a hole the aligned fresh one cannot use. The
+        // pool's first table comes from `new`, after this.
+        #[cfg(not(feature = "embedded"))]
+        {
+            let mb = self.shared.tt.size_mb().max(1);
+            self.reallocate_tt(mb);
+        }
         self.parallel_clear(true, true);
     }
 
@@ -2915,5 +3001,78 @@ mod pool_tests {
         assert!(!best.is_ok(), "no legal move");
         assert!(start.elapsed() < Duration::from_secs(5), "a mated root waited for stop");
         STOP.store(false, Ordering::Relaxed);
+    }
+
+    /// Under `embedded` the pool allocates its transposition table once, after the
+    /// threads' data, and keeps it when it is laid out again: a small machine's heap
+    /// never needs room for a second table beside the hole of a first. A thread's own
+    /// block is allocated once everything it holds is built, so a table allocated after
+    /// that block comes after all of the thread's data.
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn an_embedded_pool_allocates_its_table_once_after_the_threads_data() {
+        use crate::largemem::record;
+        use crate::tt::Bound;
+        const MB: usize = 8;
+        let table = MB << 20;
+        let thread = size_of::<ThreadData>();
+
+        record::start();
+        let mut pool = ThreadPool::new(1, MB);
+        let built = record::stop();
+        let (mut live, mut peak) = (0usize, 0usize);
+        for event in &built {
+            if event.alloc {
+                live += event.len;
+                peak = peak.max(live);
+            } else {
+                live -= event.len;
+            }
+            let what = match event.len {
+                len if len == table => " the table",
+                len if len == thread => " the thread's data",
+                _ => "",
+            };
+            let verb = if event.alloc { "alloc" } else { "free " };
+            eprintln!("{verb} {:>9} bytes{what}", event.len);
+        }
+        eprintln!("peak {peak} bytes held, {live} at the end");
+        let tables: Vec<usize> = (0..built.len())
+            .filter(|&i| built[i].len == table)
+            .collect();
+        assert_eq!(tables.len(), 1, "one table, allocated once");
+        assert!(built[tables[0]].alloc);
+        let threads_data = built.iter().position(|e| e.alloc && e.len == thread);
+        assert!(
+            threads_data.is_some_and(|i| i < tables[0]),
+            "the table came before the thread's data"
+        );
+        assert_eq!(pool.shared.tt.size_mb(), MB);
+
+        // A new layout keeps the table, and empties it as a fresh one.
+        let key = 0x1234_5678_9abc_def0;
+        let tt = &pool.shared.tt;
+        tt.store(key, 5, 100, 150, Bound::Exact, Move::NONE, 0, false);
+        record::start();
+        pool.resize_threads(2);
+        pool.resize_threads(1);
+        let rebuilt = record::stop();
+        assert!(
+            rebuilt.iter().all(|e| e.len != table),
+            "a new layout reallocated the table"
+        );
+        assert!(
+            pool.shared.tt.probe(key, 0, 0).is_none(),
+            "a new layout kept an entry"
+        );
+
+        // A new size releases the table before allocating the next.
+        record::start();
+        pool.resize_hash(MB / 2);
+        let resized = record::stop();
+        let released = resized.iter().position(|e| !e.alloc && e.len == table);
+        let allocated = resized.iter().position(|e| e.alloc && e.len == table / 2);
+        let order = released.zip(allocated);
+        assert!(order.is_some_and(|(r, a)| r < a), "{resized:?}");
     }
 }

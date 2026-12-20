@@ -1389,7 +1389,7 @@ mod tests {
             } else {
                 pos.piece_on(mv.to_sq())
             },
-            queen_flip: [false; 2],
+            state_change: [false; 2],
         }
     }
 

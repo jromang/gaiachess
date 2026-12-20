@@ -270,10 +270,10 @@ tunable! {
     OW_THRESHOLD = 20, -50, 100, 5;
     /// RFP bonus when opponent position is worsening (search units).
     RFP_OW_BONUS = 8, 0, 100, 5;
-    /// Min prior reduction (plies) for hindsight depth++.
-    HINDSIGHT_INC_MIN_R = 1, 1, 5, 1;
-    /// Min prior reduction (plies) for hindsight depth--.
-    HINDSIGHT_DEC_MIN_R = 1, 1, 4, 1;
+    /// Min prior reduction (1/1024 ply) for hindsight depth++.
+    HINDSIGHT_INC_MIN_R = 1, 0, 5120, 128;
+    /// Min prior reduction (1/1024 ply) for hindsight depth--.
+    HINDSIGHT_DEC_MIN_R = 1, 0, 4096, 128;
     /// Eval sum threshold for hindsight depth--.
     HINDSIGHT_DEC_THRESHOLD = 104, 0, 300, 15;
     /// Minimum depth for hindsight depth--. At 2 the depth stays positive.
@@ -368,7 +368,7 @@ tunable! {
     /// Fifty-move rule scaling denominator.
     FIFTY_MOVE_SCALE = 232, 100, 500, 20;
 
-    // === Null move pruning (9) ===
+    // === Null move pruning (10) ===
     /// Minimum depth for null move pruning.
     NMP_MIN_DEPTH = 4, 2, 8, 1;
     /// Base null move reduction.
@@ -392,6 +392,9 @@ tunable! {
     NMP_MARGIN_BASE = 175, 0, 1200, 60;
     NMP_MARGIN_DEPTH = 4, 0, 60, 4;
     NMP_MARGIN_IMPROVING = 14, 0, 200, 15;
+    /// Near-miss null move: when the null search fails low by less than this
+    /// margin, the rest of the node is searched one ply shallower. 0 disables it.
+    NMP_NEAR_MISS_MARGIN = 114, 0, 240, 12;
 
     // === ProbCut (8) ===
     /// Minimum depth for ProbCut pruning.
@@ -630,12 +633,16 @@ tunable! {
     /// Extra depth an expected cut node needs before IIR.
     IIR_CUTNODE_DEPTH = 2, 0, 6, 1;
 
-    // === Transposition table cutoff (1) ===
+    // === Transposition table cutoff (2) ===
     /// Up to this depth a fail-high is taken from the table only at an expected
     /// cut node; a fail-low is taken everywhere. 0 turns the guard off. Played at
     /// every depth against neighbours tuned without it, it gained nothing
     /// measurable, hence the zero; the range stops there.
     TT_CUT_GUARD_DEPTH = 1, 0, 12, 1;
+    /// A fail-high no further than this above beta, in score units, is taken from
+    /// the table only when the entry was searched one ply deeper than the node.
+    /// 0 turns the rule off.
+    TT_CUT_DEEPER_MARGIN = 32, 0, 512, 8;
 
     // === Transposition table replacement (3) ===
     /// Plies of depth one search of age costs an entry when a write picks which
@@ -705,6 +712,12 @@ tunable! {
     NFH_DIV10 = 31, 10, 120, 5;
     /// History update one ply deeper when the cutoff beats beta by more than X.
     HIST_HIGH_MARGIN = 402, 0, 1000, 40;
+    /// Malus of the quiets tried before a cutoff: it starts at X / 1024 of the
+    /// malus, before the first multiplication by the step.
+    QUIET_MALUS_FIRST = 1159, 768, 1536, 32;
+    /// Malus of the quiets tried before a cutoff: multiplied by X / 1024 before
+    /// each of them. 1024 with a start of 1024 gives every one the same.
+    QUIET_MALUS_STEP = 921, 600, 1024, 16;
 
     // === Continuation history gravity on the combined score (1) ===
     /// Gravity divisor of the continuation update, applied to the move's combined
@@ -814,6 +827,23 @@ tunable! {
     QS_CAP_HIST_BONUS = 101, 0, 400, 20;
     /// Capture history malus to the other noisy moves searched before it.
     QS_CAP_HIST_MALUS = 171, 0, 400, 20;
+
+    // === Doubt (5) ===
+    // How far the search tends to land from the node's static evaluation (`doubt.rs`),
+    // relative to the average node. Each parameter is the share, in 1024ths, of a margin
+    // that follows it: at 1024 a node where the search moves twice as far gets twice the
+    // margin, the average node keeps its own. All neutral at 0.
+    /// Reverse futility margin, on the downside doubt.
+    DOUBT_RFP = 0, 0, 2048, 128;
+    /// Null move: the base margin of its evaluation condition, on the downside doubt.
+    DOUBT_NMP = 0, 0, 2048, 128;
+    /// Futility: the depth term of the margin, on the upside doubt.
+    DOUBT_FP = 0, 0, 2048, 128;
+    /// Qsearch futility margin, on the upside doubt.
+    DOUBT_QS = 0, 0, 2048, 128;
+    /// Late move reductions: 1024ths of a ply taken off at a node where the search moves
+    /// twice as far, both sides averaged.
+    DOUBT_LMR = 0, 0, 2048, 128;
 }
 
 // === Move Overhead — standalone, exposed as UCI option ===
@@ -889,6 +919,17 @@ fixed! {
     CHILD_EVAL_QS = 0, 0, 1, 1;
     /// Child evaluation, variant: 0 = also look at quiets whose child has a TT entry.
     CHILD_EVAL_SKIP_TT = 1, 0, 1, 1;
+    /// Doubt: 1 = the network's doubt outputs replace the tables' value on the nodes it
+    /// has just evaluated (`doubt.rs`), which costs two more rows of its last layer per
+    /// evaluation; 0 = the tables alone.
+    DOUBT_HEAD = 0, 0, 1, 1;
+    /// Upcoming repetition and the correction history: 0 leaves the tables alone,
+    /// 1 teaches them the draw as a lower bound (only an evaluation below it
+    /// moves), 2 as an exact score (an evaluation above it comes down as well).
+    REP_CORR_MODE = 2, 0, 2, 1;
+    /// Least depth the repetition update is weighted as, the draw being proven
+    /// whatever depth the node has left. 0: the node's own depth.
+    REP_CORR_MIN_DEPTH = 0, 0, 16, 2;
 }
 
 /// Set a parameter (tunable or fixed) by name. Returns `true` if found.

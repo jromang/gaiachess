@@ -25,7 +25,8 @@
 //! the table below is never even built.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::atomic64::AtomicU64;
 
 use crate::position::Position;
 use crate::types::{Color, Move};

@@ -8,7 +8,7 @@
 #   ./tools/pgo/build-release.sh                           # Linux + Windows
 #   ./tools/pgo/build-release.sh --linux-only              # Linux only
 #   ./tools/pgo/build-release.sh --console-only            # Windows console engine only
-#   ./tools/pgo/build-release.sh --studio-only             # Windows studio only
+#   ./tools/pgo/build-release.sh --studio-only             # studio only (this host's platform)
 #   ./tools/pgo/build-release.sh nets/gen1.nnue spsa       # Custom net + SPSA
 #   PGO_SKIP=1 ./tools/pgo/build-release.sh                # Same variants, no PGO
 #
@@ -19,8 +19,8 @@
 # Prerequisites:
 #   - llvm-profdata
 #   - For Windows: mingw-w64-gcc, rustup target x86_64-pc-windows-gnu
-#   - For the Windows studio: CUDA_PATH and OPTIX_ROOT (tools/pgo/fetch-optix.sh), or
-#     STUDIO_OPTIX=0 for a studio without OptiX
+#   - For the studio (Windows and Linux): CUDA_PATH and OPTIX_ROOT (tools/pgo/fetch-optix.sh),
+#     or STUDIO_OPTIX=0 for a studio without OptiX
 set -euo pipefail
 
 # --- Arguments ---
@@ -31,7 +31,7 @@ set -euo pipefail
 # loudly when that is wrong, rather than silently building the other one.
 # --console-only builds the Windows console engine alone (see below), and leaves
 # the other binaries already in the output directory where they are; --studio-only,
-# the same for the Windows studio.
+# the same for the studio of the host's platform, Windows or Linux.
 EXPECT_PLATFORM=""
 CONSOLE_ONLY=0
 STUDIO_ONLY=0
@@ -39,7 +39,7 @@ case "${1:-}" in
     --linux-only)   EXPECT_PLATFORM=linux;   shift ;;
     --windows-only) EXPECT_PLATFORM=windows; shift ;;
     --console-only) EXPECT_PLATFORM=windows; CONSOLE_ONLY=1; shift ;;
-    --studio-only)  EXPECT_PLATFORM=windows; STUDIO_ONLY=1; shift ;;
+    --studio-only)  STUDIO_ONLY=1; shift ;;
 esac
 
 cd "$(dirname "$0")/../.."
@@ -170,14 +170,19 @@ if [ "$PLATFORM" = windows ] && [ "$STUDIO_ONLY" != 1 ]; then
     fi
 fi
 
-# --- Windows only: the studio interface ---
+# --- The studio interface: Windows, and Linux with --studio-only ---
 # The `universal` engine with the studio (egui, a path-traced 3D board) in place of
 # the pixel-art board: a build with both features opens the studio. Same baseline,
 # dispatch and PGO; it profiles itself, since the extra feature changes the crate's
 # metadata hash and with it every mangled name a profile is keyed on. OptiX traces
 # and denoises its board on an NVIDIA card (OpenGL elsewhere): built with nvcc and
 # NVIDIA's headers, from CUDA_PATH and OPTIX_ROOT (tools/pgo/fetch-optix.sh).
-if [ "$PLATFORM" = windows ] && [ "$CONSOLE_ONLY" != 1 ]; then
+# On Linux the studio is built alone, by --studio-only, on an older system than the
+# other binaries: Rust's std links pidfd_spawnp (glibc 2.39) into any program that
+# spawns a process, and the studio spawns its engine; glibc 2.38's headers also turn
+# atoi into __isoc23_strtol. Built next to universal and compat, the studio would
+# not start on Debian 12 or Ubuntu 22.04, where those two do.
+if [ "$CONSOLE_ONLY" != 1 ] && { [ "$PLATFORM" = windows ] || [ "$STUDIO_ONLY" = 1 ]; }; then
     studio_features=$(augment_features "nnue,syzygy,nalimov,gaiatb,online-tb,gui-studio")
     if [ "${STUDIO_OPTIX:-1}" != 0 ]; then
         studio_features="$studio_features,studio-optix"

@@ -5,11 +5,11 @@
 //! NNUE accumulator: dual-perspective i16 vector with incremental updates.
 //!
 //! One array per perspective holds the whole feature transformer sum: the bias, the
-//! K32Q2 piece-square features, the pawn pairs and the threats (all i8 weights). An
+//! K32H3 piece-square features, the pawn pairs and the threats (all i8 weights). An
 //! update reads and writes it once, the activation reads one array.
 //!
 //! The Finny table (`FinnyTable`) caches the bias plus the piece-square part per king
-//! square and opponent queen; the pawn pairs have their own cache in `threats.rs`.
+//! square and heavy-material state; the pawn pairs have their own cache in `threats.rs`.
 //!
 //! Lazily updated: `Network::ensure_all_updated()` walks back to the nearest
 //! accurate ancestor and applies the recorded moves forward. Null moves mark
@@ -23,7 +23,7 @@ use super::features;
 use super::kernels::dispatch;
 use super::move_threats::MoveThreats;
 use super::network::{self, Aligned, NNUEParams};
-use super::{L1_SIZE, PSQ_PER_BLOCK, QUEEN_STATES};
+use super::{L1_SIZE, PSQ_PER_BLOCK, PSQ_STATES};
 
 // ============================================================
 // Delta info — stored per ply for lazy incremental updates
@@ -36,9 +36,9 @@ pub struct AccDelta {
     pub mv: Move,
     pub moved_piece: Piece,
     pub captured_piece: Piece,
-    /// Per perspective, whether the move makes the opponent's queen appear or
-    /// disappear: the perspective's piece-square block changes.
-    pub queen_flip: [bool; 2],
+    /// Per perspective, whether the move changes its heavy-material state (a rook
+    /// or a queen appears or disappears): the perspective's piece-square block changes.
+    pub state_change: [bool; 2],
 }
 
 impl Default for AccDelta {
@@ -47,15 +47,9 @@ impl Default for AccDelta {
             mv: Move::NONE,
             moved_piece: Piece::NONE,
             captured_piece: Piece::NONE,
-            queen_flip: [false; 2],
+            state_change: [false; 2],
         }
     }
-}
-
-/// Whether the opponent of `perspective` has a queen in `pieces`.
-#[inline(always)]
-pub(super) fn opponent_queen(pieces: &[u64; 12], perspective: Color) -> bool {
-    pieces[Piece::new(PieceType::Queen, !perspective).index()] != 0
 }
 
 // ============================================================
@@ -63,18 +57,18 @@ pub(super) fn opponent_queen(pieces: &[u64; 12], perspective: Color) -> bool {
 // ============================================================
 //
 // Finny Tables (introduced by Finn Eggers). When a move changes the piece-square
-// block of a perspective (its king moved, the opponent's queen appeared or
-// disappeared), a full refresh from scratch is expensive. Instead, we cache the FT
-// output and piece bitboards per (perspective, king square, opponent queen) slot. On
-// refresh, we diff cached vs current bitboards and apply only the changed features —
-// typically much cheaper than a full recomputation.
+// block of a perspective (its king moved, its heavy-material state changed), a full
+// refresh from scratch is expensive. Instead, we cache the FT output and piece
+// bitboards per (perspective, king square, state) slot. On refresh, we diff cached vs
+// current bitboards and apply only the changed features — typically much cheaper
+// than a full recomputation.
 //
-// Dimensions: [perspective:2][king square:64][opponent queen:2] (~560KB/thread, of
-// which a search touches the few king squares it visits).
+// Dimensions: [perspective:2][king square:64][state:3] (~840KB/thread, of which a
+// search touches the few king squares it visits).
 //
 // Reference: CPW — NNUE § Accumulator Refresh Table (Finny Tables)
 
-/// Cached accumulator values for one (perspective, king square, opponent queen) slot.
+/// Cached accumulator values for one (perspective, king square, state) slot.
 ///
 /// Stores the FT output and the piece bitboards that produced it.
 /// On a block-changing refresh, we diff cached vs current bitboards
@@ -102,32 +96,32 @@ impl FinnyEntry {
     }
 }
 
-/// Entries in a Finny table: perspective, king square, opponent queen.
-const FINNY_ENTRIES: usize = 2 * 64 * QUEEN_STATES;
+/// Entries in a Finny table: perspective, king square, heavy-material state.
+const FINNY_ENTRIES: usize = 2 * 64 * PSQ_STATES;
 
 /// Per-thread accumulator refresh table (Finny tables).
 ///
-/// Dimensions: `[perspective: 2][king square: 64][opponent queen: 2]`, held flat and
-/// on the heap: built in place, a nested array of 560 KB would pass through the stack.
+/// Dimensions: `[perspective: 2][king square: 64][state: 3]`, held flat and on the
+/// heap: built in place, a nested array of 840 KB would pass through the stack.
 pub struct FinnyTable {
     entries: Box<[FinnyEntry]>,
     /// Network generation at time of initialization (for EvalFile reload detection).
     generation: u64,
 }
 
-/// Where an entry sits in the Finny table: perspective, king square, opponent queen.
+/// Where an entry sits in the Finny table: perspective, king square, state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct FinnyKey {
     pov: usize,
     king: usize,
-    queen: usize,
+    state: usize,
 }
 
 impl FinnyKey {
     #[inline(always)]
     fn index(self) -> usize {
-        debug_assert!(self.pov < 2 && self.king < 64 && self.queen < QUEEN_STATES);
-        (self.pov * 64 + self.king) * QUEEN_STATES + self.queen
+        debug_assert!(self.pov < 2 && self.king < 64 && self.state < PSQ_STATES);
+        (self.pov * 64 + self.king) * PSQ_STATES + self.state
     }
 }
 
@@ -156,7 +150,7 @@ impl FinnyTable {
         }
     }
 
-    /// The entry of `perspective` for its king on `king_sq` and the opponent queen of
+    /// The entry of `perspective` for its king on `king_sq` and the heavy material of
     /// `pieces`, brought to the position given by `pieces` and `board`: diffed against
     /// what the entry last held, only the changed features applied. Returns where it
     /// sits, for [`FinnyTable::entry`].
@@ -173,13 +167,13 @@ impl FinnyTable {
         super::threats::tally::add(super::threats::tally::PST_REFRESHES, 1);
 
         let pov = perspective.index();
-        let queen = opponent_queen(pieces, perspective);
+        let state = features::state(pieces, perspective);
         let flip = features::flip_mask(king_sq, perspective);
-        let block_base = features::block(king_sq, perspective, queen) * PSQ_PER_BLOCK;
+        let block_base = features::block(king_sq, perspective, state) * PSQ_PER_BLOCK;
         let key = FinnyKey {
             pov,
             king: king_sq.index(),
-            queen: queen as usize,
+            state,
         };
         let entry = &mut self.entries[key.index()];
 
@@ -213,7 +207,7 @@ impl FinnyTable {
                     Square(sq as u8),
                     king_sq,
                     perspective,
-                    queen
+                    state
                 )
             );
             idx as u32
@@ -367,7 +361,7 @@ impl Accumulator {
     pub fn refresh_with_params(&mut self, params: &NNUEParams, pos: &Position, perspective: Color) {
         let pov = perspective.index();
         let king_sq = pos.king_sq(perspective);
-        let queen = opponent_queen(&pos.pieces, perspective);
+        let state = features::state(&pos.pieces, perspective);
 
         let column = network::memory_to_logical();
         let acc = &mut self.values.0[pov];
@@ -383,7 +377,7 @@ impl Accumulator {
                     sq,
                     king_sq,
                     perspective,
-                    queen,
+                    state,
                 );
                 let w = &params.ft_psq_weights.0[f].w;
                 for i in 0..L1_SIZE {
@@ -401,15 +395,15 @@ impl Accumulator {
     /// The piece-square features the move into this ply changed for `perspective`.
     ///
     /// NOTE: `pos` is the position the update ends at, not the one at this ply. It
-    /// only gives the king square of `perspective` and whether its opponent has a
-    /// queen, which name the same block all along a chain: a move that changes them is
-    /// a refresh.
+    /// only gives the king square of `perspective` and its heavy-material state,
+    /// which name the same block all along a chain: a move that changes them is a
+    /// refresh.
     pub(super) fn psq_changes(&self, pos: &Position, perspective: Color) -> PsqChanges {
         let delta = &self.delta;
         let mv = delta.mv;
         debug_assert!(mv != Move::NONE, "psq_changes: null move");
         let king_sq = pos.king_sq(perspective);
-        let queen = opponent_queen(&pos.pieces, perspective);
+        let state = features::state(&pos.pieces, perspective);
         let piece = delta.moved_piece;
         let captured = delta.captured_piece;
         let mt = mv.move_type();
@@ -418,7 +412,7 @@ impl Accumulator {
         let piece_color = piece.color();
         let piece_type = piece.piece_type();
         let feature = |color: Color, pt: PieceType, sq: Square| {
-            features::feature_index(color, pt, sq, king_sq, perspective, queen)
+            features::feature_index(color, pt, sq, king_sq, perspective, state)
         };
 
         let mut ch = PsqChanges::new();

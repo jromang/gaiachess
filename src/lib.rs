@@ -12,12 +12,14 @@ pub mod mostat;
 pub mod ttstat;
 pub mod qsstat;
 
+pub mod atomic64;
 pub mod bitboard;
 pub mod book;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu;
 mod cpuload;
 pub mod cuckoo;
+pub mod doubt;
 pub mod eval;
 pub mod history;
 pub mod largemem;
@@ -25,6 +27,8 @@ pub mod lmr_factorized;
 pub mod movegen;
 pub mod movepick;
 pub mod nnue;
+#[cfg(feature = "nnue-p4")]
+pub mod nnue_p4;
 pub mod numa;
 pub mod perft;
 pub mod position;
@@ -78,6 +82,13 @@ pub mod tree;
 pub mod uci;
 #[cfg(all(windows, windowed))]
 pub mod win_console;
+
+/// The network the search evaluates with: GaiaNet-T9 (`nnue`), or P4-B (`nnue_p4`) with the
+/// feature `nnue-p4`.
+#[cfg(not(feature = "nnue-p4"))]
+pub use nnue as net;
+#[cfg(feature = "nnue-p4")]
+pub use nnue_p4 as net;
 
 /// Selects the runtime SIMD and slider implementations. Must run before any search.
 ///

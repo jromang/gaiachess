@@ -6,7 +6,8 @@
 //! Usage: `gaiachess datagen [threads] [positions] [depth] [output] [book.epd]`
 
 use std::io::{BufRead, BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::atomic64::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 

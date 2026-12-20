@@ -529,6 +529,11 @@ fn on_deep_stack(f: impl FnOnce() + Send + 'static) {
 }
 
 fn main() {
+    // An embedded build hands its lines to whoever hosts it; run as a program on a computer
+    // (bench, matches), it prints them, as every other build does.
+    #[cfg(feature = "embedded")]
+    gaiachess::out::set_sink(Some(Box::new(|line: &str| println!("{line}"))));
+
     // Before any thread exists, and before anything could pin one: the processors the
     // engine may use are the ones it was started on.
     gaiachess::numa::capture_startup_affinity();
@@ -957,7 +962,7 @@ fn real_main(cmd: Cmd, stdin: ProbedStdin) {
                 println!("Network:     {}", option_env!("MODEL").unwrap_or("unknown"));
                 println!(
                     "Arch hash:   {:#010x}",
-                    gaiachess::nnue::integrity::ARCH_HASH
+                    gaiachess::net::integrity::ARCH_HASH
                 );
                 println!("Shared net:  {}", gaiachess::shm::describe());
             }
@@ -1010,7 +1015,7 @@ fn real_main(cmd: Cmd, stdin: ProbedStdin) {
             }
             #[cfg(target_arch = "aarch64")]
             {
-                let simd = gaiachess::nnue::simd_label();
+                let simd = gaiachess::net::simd_label();
                 let how = if cfg!(target_feature = "dotprod") {
                     "static"
                 } else {

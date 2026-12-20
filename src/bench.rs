@@ -54,7 +54,7 @@ pub fn run_eval(epd: &std::path::Path, rounds: usize) {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| Position::from_fen(l).ok())
         .collect();
-    let mut net = crate::nnue::Network::new();
+    let mut net = crate::net::Network::new();
     let mut moves = crate::types::ArrayBuf::<crate::types::Move, { crate::types::MAX_MOVES }>::new();
     let (mut evals, mut checksum) = (0u64, 0i64);
     let start = Instant::now();

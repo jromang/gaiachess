@@ -1104,17 +1104,17 @@ mod tests {
         network::random_network_bytes(0x9E3779B97F4A7C15)
     }
 
-    /// The K32Q2 block changes, with non-zero random weights: a king step within its
+    /// The K32H3 block changes, with non-zero random weights: a king step within its
     /// half (from an accurate parent, and at the end of a lazy chain), the last
     /// opponent queen taken by a piece and by the king, a first queen promoted, a
-    /// queen taken while another remains. After every move both perspectives equal
-    /// the sums from scratch.
+    /// queen taken while another remains, the last rook taken, a first rook promoted.
+    /// After every move both perspectives equal the sums from scratch.
     ///
     /// IGNORED by default (loads a global network, interferes with the eval tests).
-    /// Run alone: cargo test k32q2_block_changes_random_net -- --ignored
+    /// Run alone: cargo test k32h3_block_changes_random_net -- --ignored
     #[test]
     #[ignore]
-    fn k32q2_block_changes_random_net() {
+    fn k32h3_block_changes_random_net() {
         load_random_network();
 
         let play = |fen: &str, moves: &[Move], eager: bool, label: &str| {
@@ -1173,6 +1173,41 @@ mod tests {
                 &[Move::new_promotion(Square::E7, Square::D8, PieceType::Queen)],
                 eager,
                 "promotion takes the queen",
+            );
+            // The last heavy pieces go one by one: a rook takes a rook, the king takes
+            // back (no rook nor queen left), then a pawn promotes to the first rook and
+            // the other side to the first queen.
+            play(
+                "3rk3/4p2p/8/8/8/8/P7/3RK3 w - - 0 1",
+                &[
+                    Move::new(Square::D1, Square::D8),
+                    Move::new(Square::E8, Square::D8),
+                    Move::new(Square::A2, Square::A4),
+                    Move::new(Square::H7, Square::H5),
+                ],
+                eager,
+                "rooks off",
+            );
+            play(
+                "8/P6k/8/8/8/8/K6p/8 w - - 0 1",
+                &[
+                    Move::new_promotion(Square::A7, Square::A8, PieceType::Rook),
+                    Move::new_promotion(Square::H2, Square::H1, PieceType::Queen),
+                    Move::new(Square::A8, Square::H8),
+                    Move::new(Square::H7, Square::H8),
+                    Move::new(Square::A2, Square::B3),
+                    Move::new(Square::H1, Square::B1),
+                ],
+                eager,
+                "a rook then a queen promoted",
+            );
+            // A minor piece takes the only rook: both sides fall to the state without
+            // heavy pieces in one move.
+            play(
+                "4k3/3r4/8/1B6/8/8/8/4K3 w - - 0 1",
+                &[Move::new(Square::B5, Square::D7), Move::new(Square::E8, Square::D7)],
+                eager,
+                "the last rook taken by a bishop",
             );
         }
     }

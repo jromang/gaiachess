@@ -67,7 +67,11 @@ const _: () = assert!(CORRHIST_LIMIT <= i16::MAX as i32);
 /// tables between threads (R03) quadrupled the distinct slots as a side effect and won
 /// far more than sharing alone was expected to; this raises the base so the two effects
 /// can be told apart, and so a single thread gets whatever the size is worth.
+#[cfg(not(feature = "embedded"))]
 const CORRHIST_SIZE: usize = 65536;
+/// A small machine's (`embedded`): a quarter, 448 KiB for the seven tables of one thread.
+#[cfg(feature = "embedded")]
+const CORRHIST_SIZE: usize = 16384;
 
 /// Threat-indexed butterfly history: `[color][from_threatened][to_threatened][from_sq * 64 + to_sq]`.
 ///
@@ -147,7 +151,11 @@ impl ButterflyHistory {
 }
 
 /// Pawn-structure rows of the pawn history per thread.
+#[cfg(not(feature = "embedded"))]
 const PAWN_HIST_SIZE: usize = 8192;
+/// A small machine's (`embedded`): 768 KiB for one thread instead of 12 MiB.
+#[cfg(feature = "embedded")]
+const PAWN_HIST_SIZE: usize = 512;
 
 /// One pawn structure's row of the pawn history: `[piece][to_sq]`, relaxed atomics.
 pub type PawnRow = [[AtomicI16; Square::NUM]; Piece::NUM];
@@ -576,20 +584,41 @@ impl Countermoves {
 
 /// Which of the key-indexed correction tables an entry belongs to.
 ///
-/// The four live interleaved in one allocation, so a slot is
+/// They live interleaved in one allocation, so a slot is
 /// `[stm][kind]`: one base pointer, one mask, one length. Each kind is looked up
-/// with its own key and only ever touches its own field, so they stay four
+/// with its own key and only ever touches its own field, so they stay
 /// independent tables that happen to share a shape.
+///
+/// The pawn key has four tables, by which sides still have a queen (neither, White
+/// alone, Black alone, both): the same pawn structure is not worth the same in each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum CorrKind {
+    /// Pawn key, no queen on the board.
     Pawn = 0,
     Minor = 1,
     NonPawnWhite = 2,
     NonPawnBlack = 3,
+    /// Pawn key, White alone has a queen.
+    PawnQueenWhite = 4,
+    /// Pawn key, Black alone has a queen.
+    PawnQueenBlack = 5,
+    /// Pawn key, both sides have a queen.
+    PawnQueenBoth = 6,
 }
 
 impl CorrKind {
+    /// The pawn table for a position, by which sides still have a queen.
+    #[inline]
+    pub fn pawn(white_queen: bool, black_queen: bool) -> CorrKind {
+        match (white_queen, black_queen) {
+            (false, false) => CorrKind::Pawn,
+            (true, false) => CorrKind::PawnQueenWhite,
+            (false, true) => CorrKind::PawnQueenBlack,
+            (true, true) => CorrKind::PawnQueenBoth,
+        }
+    }
+
     /// The non-pawn table for a given piece colour.
     #[inline]
     pub fn non_pawn(color: Color) -> CorrKind {
@@ -606,7 +635,7 @@ impl CorrKind {
 }
 
 /// Number of correction kinds packed into one slot.
-const CORR_KINDS: usize = 4;
+const CORR_KINDS: usize = 7;
 
 /// Correction histories keyed by position structure, shared by every search thread.
 ///
@@ -694,11 +723,29 @@ impl SharedCorrectionHistory {
     }
 
     /// Ask for the four slots [`get`](Self::get) will read for a position with these
-    /// keys and side to move. Each kind is looked up with its own key, so these are
-    /// four cache lines anywhere in a table of megabytes.
+    /// keys and side to move, `pawn_kind` being its pawn table. Each kind is looked up
+    /// with its own key, so these are four cache lines anywhere in a table of megabytes.
     #[inline]
-    pub fn prefetch(&self, pawn: u64, minor: u64, non_pawn: [u64; 2], stm: Color) {
-        prefetch_line(self.slot(CorrKind::Pawn, pawn, stm));
+    pub fn prefetch(
+        &self,
+        pawn_kind: CorrKind,
+        pawn: u64,
+        minor: u64,
+        non_pawn: [u64; 2],
+        stm: Color,
+    ) {
+        debug_assert!(
+            matches!(
+                pawn_kind,
+                CorrKind::Pawn
+                    | CorrKind::PawnQueenWhite
+                    | CorrKind::PawnQueenBlack
+                    | CorrKind::PawnQueenBoth
+            ),
+            "prefetch: {:?} is not a pawn table",
+            pawn_kind
+        );
+        prefetch_line(self.slot(pawn_kind, pawn, stm));
         prefetch_line(self.slot(CorrKind::Minor, minor, stm));
         prefetch_line(self.slot(CorrKind::NonPawnWhite, non_pawn[0], stm));
         prefetch_line(self.slot(CorrKind::NonPawnBlack, non_pawn[1], stm));
@@ -849,11 +896,14 @@ fn prefetch_line<T>(ptr: *const T) {
 mod tests {
     use super::*;
 
-    const KINDS: [CorrKind; 4] = [
+    const KINDS: [CorrKind; CORR_KINDS] = [
         CorrKind::Pawn,
         CorrKind::Minor,
         CorrKind::NonPawnWhite,
         CorrKind::NonPawnBlack,
+        CorrKind::PawnQueenWhite,
+        CorrKind::PawnQueenBlack,
+        CorrKind::PawnQueenBoth,
     ];
 
     #[test]

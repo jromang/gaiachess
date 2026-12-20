@@ -7,7 +7,7 @@ default-members = ["."]
 
 [package]
 name = "gaiachess"
-version = "4.5.1"
+version = "4.5.2"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Jean-François Romang", "David Rabel"]
@@ -20,6 +20,14 @@ publish = false
 [features]
 default = ["syzygy", "gaiatb", "online-tb", "nalimov", "gui", "progress"]
 nnue = []
+# A build for a small machine (the ESP32-P4 of FemtoChess): smaller tables, the protocol's
+# lines handed to the host rather than printed, a small stack for the currline reporter.
+# Changes nothing in a build without it.
+embedded = []
+# GaiaNet P4-B in place of GaiaNet-T9 (`src/nnue_p4/`): 16 king buckets, 256 wide, no
+# threats, ~3 MB, for the ESP32-P4. The search reaches it through `gaiachess::net`; the main
+# network's module stays built (and unused). Changes nothing in a build without it.
+nnue-p4 = []
 spsa = []
 syzygy = []
 gaiatb = ["dep:zstd"]
@@ -72,7 +80,15 @@ sfxr = { version = "0.1.4", optional = true }
 # same pure-Rust decoder the embedded network already relies on.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zstd = { version = "0.14", optional = true }
+
+# The process's CPU time, for `info cpuload`: neither the browser nor ESP-IDF (no
+# CLOCK_PROCESS_CPUTIME_ID) has it.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "espidf")))'.dependencies]
 cpu-time = "1"
+
+# 64-bit atomics for a target without them (the ESP32-P4): see src/atomic64.rs.
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1", features = ["fallback"] }
 
 # The window, input and audio stack for every desktop but Haiku, which miniquad has no
 # backend for (and whose Xlib layer stops short of GLX). Haiku gets a native shim

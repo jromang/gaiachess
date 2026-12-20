@@ -6,13 +6,14 @@
 //! capture/continuation history, countermove heuristic, singular extensions, ProbCut,
 //! NNUE evaluation with correction history. Lazy SMP parallel search.
 
+use crate::doubt::Doubt;
 use crate::eval;
 use crate::history::{
     CORRHIST_LIMIT, ContCorrectionHistory, ContinuationHistory, CorrKind, stat_bonus, stat_malus,
 };
 use crate::movegen;
 use crate::movepick::{MovePicker, child_tt_key, get_captured_pt, is_quiet};
-use crate::nnue;
+use crate::net as nnue;
 use crate::position::Position;
 use crate::skill;
 use crate::stats::st;
@@ -126,6 +127,149 @@ fn easy_to_notice(td: &ThreadData, m: Move, ply: usize) -> bool {
     (own_previous != Move::NONE && own_previous.lands_on() == m.from_sq()) || td.pos.gives_check(m)
 }
 
+/// The pawn correction table a position reads and writes, one per set of sides that
+/// still have a queen: neither, White alone, Black alone, both. A pawn structure is
+/// misjudged differently in each case (king shelter, pawn majorities).
+#[inline(always)]
+fn pawn_corr_kind(pos: &Position) -> CorrKind {
+    CorrKind::pawn(
+        pos.piece_type_bb(PieceType::Queen, Color::White) != 0,
+        pos.piece_type_bb(PieceType::Queen, Color::Black) != 0,
+    )
+}
+
+/// Give `bonus` to every correction table of the position at `ply`: the pawn table of
+/// its queens, the two non-pawn tables, the minor-piece table, and the continuation
+/// cells of the last move against the moves 2 and 4 plies before the node.
+#[inline(always)]
+fn give_corrections(td: &ThreadData, shared: &SharedState, ply: usize, bonus: i32) {
+    debug_assert!(
+        bonus.abs() <= CORRHIST_LIMIT / 4,
+        "give_corrections: bonus {} out of range",
+        bonus
+    );
+    let corr_stm = td.pos.side_to_move;
+    let corr = shared.corr_of(td.numa_node);
+    corr.update(pawn_corr_kind(&td.pos), td.pos.pawn_key, corr_stm, bonus);
+    // Non-pawn correction: update both colors' tables
+    corr.update(
+        CorrKind::NonPawnWhite,
+        td.pos.non_pawn_key[0],
+        corr_stm,
+        bonus,
+    );
+    corr.update(
+        CorrKind::NonPawnBlack,
+        td.pos.non_pawn_key[1],
+        corr_stm,
+        bonus,
+    );
+    // Minor piece correction
+    corr.update(CorrKind::Minor, td.pos.minor_key, corr_stm, bonus);
+    // Continuation correction: update subtables at offsets 2 and 4
+    let base = ply + SS_OFFSET;
+    for &offset in &[2, 4] {
+        if base > offset {
+            let prev = &td.stack[base - offset];
+            let last = &td.stack[base - 1];
+            if prev.played_move != Move::NONE && last.played_move != Move::NONE {
+                ContCorrectionHistory::update(
+                    prev.cont_corr_ptr,
+                    last.moved_piece,
+                    last.played_move.to_sq(),
+                    bonus,
+                );
+            }
+        }
+    }
+}
+
+/// Upcoming repetition: teach the draw to the correction tables.
+///
+/// The side to move has a move that repeats a position, so the node is worth at
+/// least a draw, whatever its static evaluation says. Most such nodes leave at once
+/// (a null window below the draw is cut by it) and never evaluate: the position is
+/// evaluated here for the tables alone, and its correction pulled towards the draw
+/// as the end of a node pulls it towards the search score.
+///
+/// `REP_CORR_MODE`: 1 takes the draw as the lower bound it is (only an evaluation
+/// below it moves), 2 as an exact score (an evaluation above it comes down too).
+/// The update is weighted by the node's depth, or by `REP_CORR_MIN_DEPTH` when that
+/// is larger: the draw is proven, not searched.
+///
+/// Not in check (no evaluation), not inside a singular verification (its node has
+/// done it), not with a handicapped evaluation (the tables learn the network's).
+#[inline(never)]
+fn learn_repetition_draw(td: &mut ThreadData, shared: &SharedState, ply: usize, depth: i32) {
+    let mode = tune::REP_CORR_MODE();
+    debug_assert!((0..=2).contains(&mode), "REP_CORR_MODE {} out of range", mode);
+    debug_assert!(depth >= 1, "learn_repetition_draw: depth {}", depth);
+    if mode == 0
+        || td.pos.in_check()
+        || td.skill.active
+        || td.stack[ply + SS_OFFSET].excluded != Move::NONE
+    {
+        return;
+    }
+    td.used_lazy_eval = false;
+    let raw_eval = evaluate_pos(td, false);
+    debug_assert!(!td.used_lazy_eval, "learn_repetition_draw: lazy evaluation");
+
+    // The node's own static evaluation: correction, optimism blend, 50-move scaling.
+    let stm = td.pos.side_to_move;
+    let corr = shared.corr_of(td.numa_node);
+    let pawn_entry = corr.get(pawn_corr_kind(&td.pos), td.pos.pawn_key, stm) as i64;
+    let non_pawn_entry = corr.get(CorrKind::NonPawnWhite, td.pos.non_pawn_key[0], stm) as i64
+        + corr.get(CorrKind::NonPawnBlack, td.pos.non_pawn_key[1], stm) as i64;
+    let minor_entry = corr.get(CorrKind::Minor, td.pos.minor_key, stm) as i64;
+    let cont_corr = {
+        let base = ply + SS_OFFSET;
+        let mut cc = 0i64;
+        for &offset in &[2, 4] {
+            if base > offset {
+                let prev = &td.stack[base - offset];
+                let last = &td.stack[base - 1];
+                if prev.played_move != Move::NONE && last.played_move != Move::NONE {
+                    cc += ContCorrectionHistory::get(
+                        prev.cont_corr_ptr as *const _,
+                        last.moved_piece,
+                        last.played_move.to_sq(),
+                    ) as i64;
+                }
+            }
+        }
+        cc
+    };
+    let correction_value = (pawn_entry * tune::PAWN_CORR_FACTOR() as i64 / CORR_DIVISOR
+        + non_pawn_entry * tune::NON_PAWN_CORR_FACTOR() as i64 / CORR_DIVISOR
+        + minor_entry * tune::MINOR_CORR_FACTOR() as i64 / CORR_DIVISOR
+        + cont_corr * tune::CONT_CORR_FACTOR() as i64 / CORR_DIVISOR) as i32;
+    let material = td.pos.material() / 32;
+    let mat_mul = (tune::OPT_MAT_SCALE() + material) as i64;
+    let opt_mul = (tune::OPT_MAT_BASE() + material) as i64;
+    let blended =
+        ((raw_eval as i64 * mat_mul + td.optimism[stm.index()] as i64 * opt_mul / 32) / 1024) as i32;
+    let scaled_eval = blended as i64
+        * (tune::FIFTY_MOVE_SCALE() - td.pos.halfmove_clock as i32) as i64
+        / tune::FIFTY_MOVE_SCALE() as i64;
+    let static_eval =
+        (scaled_eval as i32 + correction_value).clamp(-SCORE_EVAL_MAX, SCORE_EVAL_MAX);
+
+    // The draw the side to move can force: 0, the score the node raises alpha to.
+    let draw = 0;
+    if mode == 1 && static_eval >= draw {
+        return;
+    }
+    let weight_depth = depth.max(tune::REP_CORR_MIN_DEPTH());
+    let bonus = ((draw - static_eval) as i64
+        * weight_depth as i64
+        * tune::CORR_UPDATE_FACTOR() as i64
+        / 1024)
+        .clamp(-(CORRHIST_LIMIT / 4) as i64, (CORRHIST_LIMIT / 4) as i64) as i32;
+    st!(td, s, s.rep_corr_updates += 1;);
+    give_corrections(td, shared, ply, bonus);
+}
+
 /// Ask for every correction cell the child will read once it has a static
 /// evaluation: the four structure-keyed slots and the two continuation cells.
 ///
@@ -138,6 +282,7 @@ fn easy_to_notice(td: &ThreadData, m: Move, ply: usize) -> bool {
 fn prefetch_corrections(td: &ThreadData, shared: &SharedState, ply: usize) {
     let pos = &td.pos;
     shared.corr_of(td.numa_node).prefetch(
+        pawn_corr_kind(pos),
         pos.pawn_key,
         pos.minor_key,
         pos.non_pawn_key,
@@ -319,6 +464,11 @@ fn evaluate_pos(td: &mut ThreadData, allow_lazy: bool) -> i32 {
 
 #[inline(always)]
 fn evaluate_unbounded(td: &mut ThreadData, allow_lazy: bool) -> i32 {
+    // Whatever answers below, the node must not take the doubt head's sums of an
+    // earlier position for its own.
+    if tune::DOUBT_HEAD() != 0 {
+        crate::doubt::forget();
+    }
     // Insufficient material: immediate draw for trivially drawn pawnless endgames
     if td.pos.pieces[Piece::WHITE_PAWN.index()] == 0
         && td.pos.pieces[Piece::BLACK_PAWN.index()] == 0
@@ -342,6 +492,10 @@ fn evaluate_unbounded(td: &mut ThreadData, allow_lazy: bool) -> i32 {
         }
         td.used_lazy_eval = false;
         let eval = td.nnue.evaluate(&td.pos);
+        #[cfg(feature = "datagen")]
+        if let Some(sampler) = td.tree_sampler.as_mut() {
+            sampler.offer(&td.pos);
+        }
         st!(td, s, {
             let (passes, groups) = crate::nnue::forward::take_nnz_tally();
             s.nnz_evals += passes;
@@ -1782,8 +1936,10 @@ fn alpha_beta<NT: NodeType>(
         t.enter(ply as u8, depth, flags, alpha, beta);
     });
 
-    // Upcoming repetition: raise alpha to draw score
+    // Upcoming repetition: raise alpha to draw score, and let the correction tables
+    // learn that the position is worth one
     if !NT::ROOT && alpha < 0 && td.pos.upcoming_repetition(ply) {
+        learn_repetition_draw(td, shared, ply, depth);
         alpha = 0;
         if alpha >= beta {
             tree_ret!(td, ply, crate::tree::X_REPETITION, depth, alpha);
@@ -1875,9 +2031,17 @@ fn alpha_beta<NT: NodeType>(
         // skip at high halfmove_clock (Graph History Interaction fix).
         // The score is checked as well as the bound: a slot read while another thread
         // writes it can pair SCORE_NONE with the bound of the entry it replaces.
+        // A fail-high within TT_CUT_DEEPER_MARGIN of beta is taken only from an entry
+        // searched one ply deeper than this node: at equal depth the node is searched.
+        // The closer to beta the score, the more often that search lands below it.
+        // A score further up, or at beta or below on any bound, is taken at equal
+        // depth.
+        let deeper_margin = tune::TT_CUT_DEEPER_MARGIN();
+        debug_assert!(deeper_margin >= 0, "deeper-entry margin {deeper_margin}");
+        debug_assert!(hit.score == SCORE_NONE || hit.score.abs() <= SCORE_INFINITE, "table score {}", hit.score);
         if !NT::PV
             && !NT::ROOT
-            && hit.depth >= depth
+            && hit.depth >= depth + (hit.score > beta && hit.score - beta <= deeper_margin) as i32
             && excluded == Move::NONE
             && td.pos.halfmove_clock < 96
             && hit.score != SCORE_NONE
@@ -2176,7 +2340,7 @@ fn alpha_beta<NT: NodeType>(
             // Pawn correction history (weighted sum / 65536)
             let stm = td.pos.side_to_move;
             let corr = shared.corr_of(td.numa_node);
-            let pawn_entry = corr.get(CorrKind::Pawn, td.pos.pawn_key, stm) as i64;
+            let pawn_entry = corr.get(pawn_corr_kind(&td.pos), td.pos.pawn_key, stm) as i64;
             // Non-pawn correction: sum of both colors' non-pawn keys
             let non_pawn_entry = corr.get(CorrKind::NonPawnWhite, td.pos.non_pawn_key[0], stm)
                 as i64
@@ -2250,6 +2414,21 @@ fn alpha_beta<NT: NodeType>(
     }
     td.ss_mut(ply).static_eval = static_eval;
     td.ss_mut(ply).correction_value = correction_value;
+    // How far the search tends to land from this node's static evaluation: read from
+    // the network's own value, so a node without one (in check, singular verification,
+    // lazy shortcut) has none.
+    let doubt = if lazy_eval_this_node {
+        Doubt::NONE
+    } else {
+        let reading = crate::doubt::read(
+            raw_eval,
+            td.pos.occupied().count_ones(),
+            !accumulators_owed,
+            crate::doubt::Site::Main,
+        );
+        st!(td, s, s.doubt_tally(0, &reading););
+        reading.doubt
+    };
 
     // Improving detection with 4-ply fallback
     let mut improvement = 0i32;
@@ -2336,7 +2515,7 @@ fn alpha_beta<NT: NodeType>(
     }
 
     // Hindsight depth adjustment:
-    // read the parent's LMR reduction (plies) and clear it.
+    // read the parent's LMR reduction (1/1024 ply) and clear it.
     let prior_reduction = if ply >= 1 {
         let r = td.ss(ply - 1).reduction;
         td.ss_mut(ply - 1).reduction = 0;
@@ -2413,6 +2592,15 @@ fn alpha_beta<NT: NodeType>(
             s.rfp.tried[crate::stats::db(depth)] += 1;
         }
     });
+    // The margin follows the node's doubt: wider where the search tends to land well
+    // below the static evaluation, narrower where it does not.
+    let rfp_margin = {
+        let margin = (rfp_mult * (depth * 1024 - tune::RFP_IMPROVING_MUL() * improving as i32)
+            / 1024)
+            .max(tune::RFP_MIN());
+        (margin + margin * (tune::DOUBT_RFP() * doubt.down / crate::doubt::NEUTRAL) / 1024)
+            .max(tune::RFP_MIN())
+    };
     // Never against a decisive bound: with beta a mate or tablebase loss the
     // margin test always passes, and `(eval + beta) / 2` would return a
     // score that is neither an evaluation nor a proof — it then lands in the
@@ -2432,11 +2620,7 @@ fn alpha_beta<NT: NodeType>(
             }
         && !is_loss_or_unproven(beta)
         && !is_win_or_unproven(eval)
-        && eval
-            - (rfp_mult * (depth * 1024 - tune::RFP_IMPROVING_MUL() * improving as i32) / 1024)
-                .max(tune::RFP_MIN())
-            + tune::RFP_OW_BONUS() * opponent_worsening as i32
-            >= beta
+        && eval - rfp_margin + tune::RFP_OW_BONUS() * opponent_worsening as i32 >= beta
     {
         st!(td, s, s.rfp.cut[crate::stats::db(depth)] += 1;);
         // The score returned sits between the eval and beta: beta's share, in 1024ths.
@@ -2486,6 +2670,11 @@ fn alpha_beta<NT: NodeType>(
     // Disable NMP when the TT indicates a fail-high whose best move
     // captures a valuable piece (Rook+). Passing the move would forfeit
     // that capture, making the null-move score unreliable.
+    // The evaluation asked for follows the node's doubt: more where the search tends to
+    // land well below the static evaluation, less where it does not.
+    let nmp_doubt = tune::NMP_MARGIN_BASE()
+        * (tune::DOUBT_NMP() * doubt.down / crate::doubt::NEUTRAL)
+        / 1024;
     // NMP cut-node guard:
     // Restrict NMP to cut nodes only. Cut nodes are predicted to
     // fail high by the PVS alternation — NMP is more reliable there.
@@ -2502,6 +2691,7 @@ fn alpha_beta<NT: NodeType>(
                 - tune::NMP_MARGIN_DEPTH() * depth
                 - tune::NMP_MARGIN_IMPROVING() * improving as i32
                 + tune::NMP_MARGIN_BASE()
+                + nmp_doubt
         && td.pos.has_non_pawn_material(td.pos.side_to_move)
         && !(tt_bound == Bound::Lower && tt_move != Move::NONE && {
             let cap = td.pos.board[tt_move.to_sq().index()];
@@ -2518,7 +2708,8 @@ fn alpha_beta<NT: NodeType>(
                 >= beta
                     - tune::NMP_MARGIN_DEPTH() * depth
                     - tune::NMP_MARGIN_IMPROVING() * improving as i32
-                    + tune::NMP_MARGIN_BASE(),
+                    + tune::NMP_MARGIN_BASE()
+                    + nmp_doubt,
             "null move: eval {} under the margin over beta {}",
             static_eval,
             beta
@@ -2623,6 +2814,22 @@ fn alpha_beta<NT: NodeType>(
                 st!(td, s, s.nmp.cut[crate::stats::db(depth)] += 1;);
                 tree_ret!(td, ply, crate::tree::X_NMP_CUTOFF, depth, null_score);
             }
+        } else if null_score < beta
+            && null_score >= beta - tune::NMP_NEAR_MISS_MARGIN()
+            && depth >= 2
+        {
+            // Near-miss null move: passing the move failed low by a few units only,
+            // so a real move is likely to hold beta. The rest of the node (ProbCut,
+            // the move loop, the TT store) is searched one ply shallower.
+            // A margin of 0 disables it: no score is both below beta and at beta.
+            debug_assert!(
+                tune::NMP_NEAR_MISS_MARGIN() > 0,
+                "near-miss null move: score {} taken with a zero margin",
+                null_score
+            );
+            st!(td, s, s.nmp_near_miss += 1;);
+            depth -= 1;
+            debug_assert!(depth >= 1, "near-miss null move: depth {} after the reduction", depth);
         }
     }
 
@@ -3333,7 +3540,12 @@ fn alpha_beta<NT: NodeType>(
                 "futility: combined history {combined_history}"
             );
             let fp_hist = tune::FP_HIST_MUL() * combined_history / 1024;
-            let fp_value = static_eval + tune::FP_COEFF() * depth - tune::FP_BASE() + fp_hist;
+            // The depth margin follows the node's doubt: wider where the search tends
+            // to land well above the static evaluation.
+            let fp_depth = tune::FP_COEFF() * depth;
+            let fp_value = static_eval + fp_depth - tune::FP_BASE()
+                + fp_hist
+                + fp_depth * (tune::DOUBT_FP() * doubt.up / crate::doubt::NEUTRAL) / 1024;
             if fp_value <= alpha && !move_gives_check(&td.pos) {
                 if best_score < fp_value {
                     best_score = fp_value;
@@ -3632,6 +3844,10 @@ fn alpha_beta<NT: NodeType>(
                     r += tune::LMR_BAD_TT_SCORE();
                 }
 
+                // Doubt: reduce less where the search tends to land far from the
+                // node's static evaluation, more where it does not.
+                r -= tune::DOUBT_LMR() * doubt.both() / crate::doubt::NEUTRAL;
+
                 // Shallow TT depth is less reliable: reduce more
                 r += tune::LMR_TT_SHALLOW_DEPTH()
                     * (tt_score != SCORE_NONE && tt_depth < depth) as i32;
@@ -3652,12 +3868,12 @@ fn alpha_beta<NT: NodeType>(
                     // sitting next to them in the same list.
                     r -= tune::LMR_KILLER_SUB();
                 }
-                // Parent reduction, in plies, so this coefficient is the amount
-                // added per ply the parent was reduced — no /1024. Read from
+                // Parent reduction, in 1/1024 ply like this coefficient, which is
+                // the amount added per ply the parent was reduced. Read from
                 // `prior_reduction` and not from the stack: the hindsight block at
                 // the top of the node consumes that field and zeroes it, so the
                 // stack slot is always 0 by the time the move loop runs.
-                r += tune::LMR_PARENT_RED_MUL() * prior_reduction;
+                r += tune::LMR_PARENT_RED_MUL() * prior_reduction / 1024;
                 if !is_quiet_move && picker.in_bad_captures() {
                     r += tune::LMR_BADCAP_EXTRA();
                 }
@@ -3715,8 +3931,11 @@ fn alpha_beta<NT: NodeType>(
                     + NT::PV as i32;
                 debug_assert!(reduced_depth >= 1 && reduced_depth <= max_depth + 1);
 
-                // Store reduction in plies for hindsight adjustment in child nodes
-                td.ss_mut(ply).reduction = new_depth - reduced_depth;
+                // The child reads the reduction as it was computed, in 1/1024 ply,
+                // before the rounding and the bounds of `reduced_depth`: its
+                // hindsight thresholds and the parent-reduction term then see a
+                // fraction of a ply, and a reduction the bounds took back.
+                td.ss_mut(ply).reduction = r;
                 st!(td, s, {
                     s.lmr_searches += 1;
                     if reduced_depth < new_depth {
@@ -4017,9 +4236,19 @@ fn alpha_beta<NT: NodeType>(
                             in_check,
                         );
 
-                        // Malus for other tried quiets
+                        // Malus for the other quiets tried, lighter for each one tried
+                        // later: the first ones were the picker's best guesses, and
+                        // their failure says the most. It starts at
+                        // QUIET_MALUS_FIRST / 1024 of the malus and is multiplied by
+                        // QUIET_MALUS_STEP / 1024 before each quiet, the first included.
+                        let step = tune::QUIET_MALUS_STEP();
+                        debug_assert!((0..=1024).contains(&step), "malus step {step}");
+                        let mut decayed = malus * tune::QUIET_MALUS_FIRST() / 1024;
                         for &q in quiets_searched.filled(quiet_count) {
                             if q != m {
+                                decayed = decayed * step / 1024;
+                                debug_assert!(decayed >= 0, "decayed malus {decayed}");
+                                let malus = decayed;
                                 let q_piece = td.pos.board[q.from_sq().index()];
                                 td.history.update(stm, q, td.pos.threats, -malus);
                                 td.pawn_history
@@ -4249,40 +4478,7 @@ fn alpha_beta<NT: NodeType>(
                 / 1024)
                 .clamp(-(CORRHIST_LIMIT / 4) as i64, (CORRHIST_LIMIT / 4) as i64)
                 as i32;
-            let corr_stm = td.pos.side_to_move;
-            let corr = shared.corr_of(td.numa_node);
-            corr.update(CorrKind::Pawn, td.pos.pawn_key, corr_stm, bonus);
-            // Non-pawn correction: update both colors' tables
-            corr.update(
-                CorrKind::NonPawnWhite,
-                td.pos.non_pawn_key[0],
-                corr_stm,
-                bonus,
-            );
-            corr.update(
-                CorrKind::NonPawnBlack,
-                td.pos.non_pawn_key[1],
-                corr_stm,
-                bonus,
-            );
-            // Minor piece correction
-            corr.update(CorrKind::Minor, td.pos.minor_key, corr_stm, bonus);
-            // Continuation correction: update subtables at offsets 2 and 4
-            let base = ply + SS_OFFSET;
-            for &offset in &[2, 4] {
-                if base > offset {
-                    let prev = &td.stack[base - offset];
-                    let last = &td.stack[base - 1];
-                    if prev.played_move != Move::NONE && last.played_move != Move::NONE {
-                        ContCorrectionHistory::update(
-                            prev.cont_corr_ptr,
-                            last.moved_piece,
-                            last.played_move.to_sq(),
-                            bonus,
-                        );
-                    }
-                }
-            }
+            give_corrections(td, shared, ply, bonus);
         }
     }
 
@@ -4550,6 +4746,8 @@ fn quiescence<NT: NodeType>(
     let mut best_score;
     let mut best_move = Move::NONE;
     let mut accumulators_owed = false;
+    // The node's doubt (`doubt.rs`): none in check or on the lazy shortcut's score.
+    let mut qs_doubt = Doubt::NONE;
     if in_check {
         stand_pat = -SCORE_INFINITE;
         eval_for_tt = SCORE_NONE;
@@ -4571,6 +4769,16 @@ fn quiescence<NT: NodeType>(
             evaluate_pos(td, !td.datagen_mode)
         };
         let lazy_eval_qs = td.used_lazy_eval || td.skill.active;
+        if !lazy_eval_qs {
+            let reading = crate::doubt::read(
+                raw_eval,
+                td.pos.occupied().count_ones(),
+                tt_eval == SCORE_NONE,
+                crate::doubt::Site::Quiescence,
+            );
+            st!(td, s, s.doubt_tally(2, &reading););
+            qs_doubt = reading.doubt;
+        }
         qss! {
             use crate::qsstat::{C, inc};
             let src = if tt_eval != SCORE_NONE {
@@ -4604,7 +4812,7 @@ fn quiescence<NT: NodeType>(
             // Stand-pat with correction history
             let qs_stm = td.pos.side_to_move;
             let corr = shared.corr_of(td.numa_node);
-            let pawn_entry = corr.get(CorrKind::Pawn, td.pos.pawn_key, qs_stm) as i64;
+            let pawn_entry = corr.get(pawn_corr_kind(&td.pos), td.pos.pawn_key, qs_stm) as i64;
             let non_pawn_entry = corr.get(CorrKind::NonPawnWhite, td.pos.non_pawn_key[0], qs_stm)
                 as i64
                 + corr.get(CorrKind::NonPawnBlack, td.pos.non_pawn_key[1], qs_stm) as i64;
@@ -4761,7 +4969,11 @@ fn quiescence<NT: NodeType>(
 
     // Futility base: what the stand-pat can reach with a margin, outside the loop
     let futility_base = if !in_check {
-        stand_pat + tune::QS_FUTILITY_BASE()
+        // The margin follows the node's doubt, as the main search's futility margin does.
+        stand_pat
+            + tune::QS_FUTILITY_BASE()
+            + tune::QS_FUTILITY_BASE() * (tune::DOUBT_QS() * qs_doubt.up / crate::doubt::NEUTRAL)
+                / 1024
     } else {
         -SCORE_INFINITE
     };

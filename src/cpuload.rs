@@ -2,7 +2,7 @@
 
 use crate::time::Instant;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 fn normalize(cpu_ns: u128, wall_ns: u128, threads: usize) -> Option<u32> {
     let capacity_ns = wall_ns.saturating_mul(threads.max(1) as u128);
     if capacity_ns == 0 {
@@ -20,7 +20,7 @@ fn normalize(cpu_ns: u128, wall_ns: u128, threads: usize) -> Option<u32> {
 /// Per-search baseline shared by all search threads.
 pub struct CpuLoad {
     wall_start: Instant,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
     process_start: Option<cpu_time::ProcessTime>,
 }
 
@@ -28,7 +28,7 @@ impl CpuLoad {
     pub fn new() -> Self {
         Self {
             wall_start: Instant::now(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
             process_start: cpu_time::ProcessTime::try_now().ok(),
         }
     }
@@ -36,7 +36,7 @@ impl CpuLoad {
     /// Start a new sample window immediately before the workers begin searching.
     pub fn reset(&mut self) {
         self.wall_start = Instant::now();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
         {
             self.process_start = cpu_time::ProcessTime::try_now().ok();
         }
@@ -44,14 +44,14 @@ impl CpuLoad {
 
     /// Process utilization relative to the configured search capacity, in per mille.
     pub fn permille(&self, threads: usize) -> Option<u32> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
         {
             let wall_ns = self.wall_start.elapsed().as_nanos();
             let cpu_ns = self.process_start?.try_elapsed().ok()?.as_nanos();
             return normalize(cpu_ns, wall_ns, threads);
         }
 
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "espidf"))]
         {
             let _ = threads;
             None
@@ -65,7 +65,7 @@ impl Default for CpuLoad {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "espidf"))))]
 mod tests {
     use super::*;
 

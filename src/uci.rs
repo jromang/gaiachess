@@ -7,12 +7,13 @@
 use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use crate::atomic64::AtomicU64;
 use std::sync::mpsc;
 
 use crate::eval;
 use crate::movegen;
-use crate::nnue;
+use crate::net as nnue;
 use crate::position::Position;
 use crate::threads::{PONDER, STOP, ThreadPool};
 use crate::timeman::SearchLimits;
@@ -961,7 +962,7 @@ fn parse_setoption(
             // stay valid: nothing is cleared and no generation is bumped.
             // The new backing announces itself from where it is installed;
             // only a refusal has to be reported from here.
-            if let Err(e) = crate::nnue::network::set_shared(value.eq_ignore_ascii_case("true")) {
+            if let Err(e) = nnue::network::set_shared(value.eq_ignore_ascii_case("true")) {
                 out!("info string SharedNetwork: {e}");
             }
         }
@@ -969,17 +970,17 @@ fn parse_setoption(
             if value == "<internal>" {
                 // Back to the network built in, if a file had replaced it: the table
                 // and caches were filled by the other one.
-                if crate::nnue::network::load_internal() {
+                if nnue::network::load_internal() {
                     pool.clear();
                 }
                 out!("info string Using default evaluation");
-            } else if crate::nnue::network::is_loaded_from(&value) {
+            } else if nnue::network::is_loaded_from(&value) {
                 // A match runner sends every option again before each game: the
                 // network in service is that file, unchanged, and so are the table and
                 // the caches it filled.
                 out!("info string NNUE network from {value} already in use");
             } else {
-                match crate::nnue::network::load_from_file(&value) {
+                match nnue::network::load_from_file(&value) {
                     Ok(()) => {
                         out!("info string Loaded NNUE network from {value} (integrity verified)");
                         pool.clear();
@@ -1167,8 +1168,13 @@ fn print_eval(pos: &Position) {
                 "Normalized: {} cp (STM POV) wdl {w} {d} {l}",
                 crate::wdl::to_cp(nnue_score, pos)
             );
+            // Scraped like the evaluation's line: the two doubt outputs as the network
+            // gives them, in internal score units, before any clamp.
+            let (_, doubt) = net.outputs(pos);
+            out!("NNUE doubt: {} {} (down, up)", doubt[0], doubt[1]);
         } else {
             out!("NNUE eval:  N/A (in check)");
+            out!("NNUE doubt: N/A (in check)");
         }
         let pieces = pos.occupied().count_ones();
         let stack = nnue::stack(pos);
@@ -1241,6 +1247,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn debug_log_file_records_input_and_output() {
         let _guard = lock_transcript();
         let path = std::env::temp_dir().join("gaiachess-uci-log-test.txt");
@@ -1271,6 +1281,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn debug_log_file_appends_across_reopen() {
         let _guard = lock_transcript();
         let path = std::env::temp_dir().join("gaiachess-uci-log-append-test.txt");
@@ -1295,6 +1309,10 @@ mod tests {
     /// so too.
     #[cfg(feature = "syzygy")]
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn options_that_load_say_what_they_loaded() {
         let _guard = lock_transcript();
         let text = transcript(
@@ -1338,6 +1356,10 @@ mod tests {
     /// a search that only `stop` would end; Chess960 castles are written as the GUI
     /// writes them.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn go_perft_divides_instead_of_searching() {
         let _guard = lock_transcript();
         let text = transcript("perft", &["position startpos", "go perft 3"]);
@@ -1363,6 +1385,10 @@ mod tests {
     /// `bench` runs inside a session, at full strength whatever level the session plays
     /// at, and leaves that level as it found it. It used to be ignored without a word.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn bench_runs_in_the_session_and_keeps_its_level() {
         let _guard = lock_transcript();
         let text = transcript(
@@ -1382,6 +1408,10 @@ mod tests {
     /// computed in check, where the static evaluation is undefined (a debug build used
     /// to panic there). The label used to say white's point of view.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn eval_prints_pesto_from_the_side_to_move() {
         let _guard = lock_transcript();
         let pesto = |text: &str| -> i32 {
@@ -1412,6 +1442,10 @@ mod tests {
     /// `<empty>`, the protocol's empty string and the option's advertised default, closes
     /// the log. It used to open a file called `<empty>` in the working directory.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn debug_log_file_empty_closes_the_log() {
         let _guard = lock_transcript();
         let path = std::env::temp_dir().join(format!(
@@ -1449,6 +1483,27 @@ mod tests {
     struct TranscriptGuard {
         _transcript: std::sync::MutexGuard<'static, ()>,
         _level: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// An embedded build's lines go to the function its host gave, and nowhere else.
+    #[cfg(feature = "embedded")]
+    #[test]
+    fn an_embedded_build_hands_its_lines_to_the_host() {
+        use std::sync::{Arc, Mutex};
+        let _guard = lock_transcript();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        crate::out::set_sink(Some(Box::new(move |line: &str| {
+            sink.lock().expect("lines").push(line.to_string());
+        })));
+        let mut session = UciSession::new();
+        for command in ["isready", "position startpos", "go depth 3"] {
+            session.command(command);
+        }
+        crate::out::set_sink(None);
+        let lines = lines.lock().expect("lines");
+        assert!(lines.iter().any(|l| l == "readyok"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("bestmove ")), "{lines:?}");
     }
 
     fn lock_transcript() -> TranscriptGuard {
@@ -1801,6 +1856,10 @@ mod tests {
     /// Full strength after a weakened level searches as a fresh engine would: nothing
     /// the weak level stored in the tables or the histories is read back.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn a_change_of_level_leaves_nothing_behind() {
         let _guard = lock_transcript();
         let position =
@@ -1919,6 +1978,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn show_wdl_adds_three_probabilities_before_the_node_count() {
         let _guard = lock_transcript();
         let text = transcript(
@@ -1957,6 +2020,10 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn native_search_info_reports_cpu_load() {
         let _guard = lock_transcript();
         let text = transcript(
@@ -1983,6 +2050,10 @@ mod tests {
     /// The option is display only: the same search prints two different numbers for one
     /// score, and turning it off gives the search's own unit back untouched.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn normalizing_only_rescales_what_is_printed() {
         let _guard = lock_transcript();
         let position = "position fen rnbqkbnr/ppp1pppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -2114,6 +2185,10 @@ mod tests {
     /// millisecond, a short fixed-node search must show progress lines between its
     /// PV lines: depth and counters, no score, no PV.
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn a_silent_iteration_reports_its_progress() {
         let _guard = lock_transcript();
         crate::threads::HEARTBEAT_MS.store(1, std::sync::atomic::Ordering::Relaxed);
@@ -2157,6 +2232,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "embedded",
+        ignore = "reads the native Debug Log File, which an embedded build has not"
+    )]
     fn interrupted_aspiration_is_followed_by_exact_final_info() {
         let _guard = lock_transcript();
         // David's queen endgames exposed this protocol bug: if the node limit landed

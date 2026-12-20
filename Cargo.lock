@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "gaiachess"
-version = "4.5.1"
+version = "4.5.2"
 dependencies = [
  "bpaf",
  "cc",
@@ -1335,6 +1335,7 @@ dependencies = [
  "nalimov",
  "nix",
  "png 0.18.1",
+ "portable-atomic",
  "resvg",
  "rfd",
  "rodio",

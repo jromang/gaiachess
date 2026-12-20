@@ -41,7 +41,7 @@ credits, the licence and an explanation of what the twenty levels do.
 
 ![The studio: a closed Ruy Lopez on the 3D board, three lines of analysis and the score sheet open](docs/studio.jpg)
 
-The **`studio`** binaries, for Windows and macOS, carry a second interface in place of the
+The **`studio`** binaries, for Windows, Linux and macOS, carry a second interface in place of the
 pixel-art one. The board is drawn by a path tracer running on the graphics card — real
 light, soft shadows, polished wood — which refines the picture for a few seconds and then
 stops, so the machine is left alone while you think; a flat 2D board is one click away.
@@ -55,7 +55,7 @@ accuracy of each side and of each move, mistakes and blunders marked, the key mo
 picked out on a curve of winning chances. Both sides can be played by hand, any position
 set up in an editor, games saved and opened as PGN. Hints, take-backs, sounds of wood,
 six languages. It needs a graphics card with OpenGL 3.3, which means any from the last
-fifteen years or so; on Linux, build it with `--features gui-studio` (see below).
+fifteen years or so.
 
 ## Twenty opponents, not one engine turned down
 
@@ -122,7 +122,7 @@ on a laptop as on a server.
 
 ### Evaluation
 
-- **NNUE**: GaiaNet-T7 (32 king buckets × enemy-queen presence × 704 PST inputs, plus 4,560 pawn pairs and 59,808 filtered piece-interaction threat features → 1024 → sparse 32 → gated 64 → 1), 32 output stacks by piece count and queens, integer from end to end, 113 MB, trained with an in-house trainer built on [Bullet](https://github.com/jw1912/bullet)
+- **NNUE**: GaiaNet-T9 (32 king buckets × 3 heavy-material states × 704 PST inputs, plus 4,560 pawn pairs and 59,808 filtered piece-interaction threat features → 1024 → sparse 32 → gated 64 → 1), 192 output stacks by piece count, queens, pawn layout and officers, two auxiliary outputs that estimate how far a shallow search moves from the static evaluation, integer from end to end, 142 MB, trained with an in-house trainer built on [Bullet](https://github.com/jw1912/bullet)
 - **SIMD**: runtime dispatch AVX-512+VNNI / AVX-512 / AVX2 / scalar — one binary, resolved from CPUID at startup (NEON on ARM)
 - **Movegen**: per-piece PEXT (BMI2) / AVX2 BLSMSK / magic on x86, Hyperbola Quintessence (`rbit`) on ARM64; setwise AVX-512 Kogge-Stone / scalar — runtime-elected too, with PEXT skipped on the AMD generations that microcode it
 
@@ -142,7 +142,7 @@ neural network, PEXT or AVX2 for move generation — so there is nothing to choo
 | `compat` | Windows / Linux x86-64 | Any x86-64 CPU (2003+) |
 | `neon` | Linux ARM64 | RPi 4+, Graviton... |
 | `apple-silicon` | macOS | M1 and later |
-| `studio` | Windows x86-64 / macOS | The same engine as `universal` / `apple-silicon`, with the [studio](#the-studio-a-path-traced-3d-board) interface (OpenGL 3.3) |
+| `studio` | Windows / Linux x86-64 / macOS | The same engine as `universal` / `apple-silicon`, with the [studio](#the-studio-a-path-traced-3d-board) interface (OpenGL 3.3) |
 
 Take **`universal`**. Take `compat` only if `universal` does not start (a CPU older than ~2013):
 same engine, portable code paths — slower search, a scalar network below AVX2 — but the same chess.
@@ -240,7 +240,7 @@ libc. Windows and macOS need nothing extra.
 # Download the default network, the one named by DEFAULT_NET in defaults.conf
 # (all networks: https://huggingface.co/jromanghf/gaiachess-networks)
 curl -L -o nets/gaianet.bin \
-  "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/gaianet-t7-t8.bin"
+  "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/gaianet-t9.bin"
 
 # Build with the network embedded
 MODEL=nets/gaianet.bin RUSTFLAGS="-C target-cpu=native" cargo build --release --features nnue

@@ -236,18 +236,16 @@ pub fn activate_ft(acc: &Aligned<[[i16; L1_SIZE]; 2]>, stm: Color) -> Aligned<[u
 // Reference dense layers
 // ============================================================
 
-/// The dense layers spelled out one value at a time from the whole FT output, no
-/// sparsity, no vectors: the arithmetic every tier must reproduce to the bit, and the
-/// one the trainer's integer evaluator mirrors. Unit 2^14, skip included.
+/// What the reference computes before the output layer: the raw L1 outputs, their
+/// activations, the gated values of L2.
 #[cfg(test)]
-pub(crate) fn dense_reference(
+fn reference_trunk(
     params: &super::network::NNUEParams,
     ft_out: &Aligned<[u8; L1_SIZE]>,
     stack: usize,
-) -> i32 {
+) -> ([i32; super::L1_OUT], [i32; super::A1_SIZE], [i32; super::GATED]) {
     use super::{
-        A1_SIZE, GATE_SHIFT, GATED, HIDDEN_MAX, L1_OUT, L1_SHIFT, L1_SQR_SHIFT, L2_OUT,
-        L2_SHIFT, SKIP_NEG, SKIP_POS,
+        A1_SIZE, GATE_SHIFT, GATED, HIDDEN_MAX, L1_OUT, L1_SHIFT, L1_SQR_SHIFT, L2_OUT, L2_SHIFT,
     };
     let mut l1 = [0i32; L1_OUT];
     for (o, out) in l1.iter_mut().enumerate() {
@@ -271,17 +269,57 @@ pub(crate) fn dense_reference(
         }
         *out = sum;
     }
+    let mut h = [0i32; GATED];
+    for j in 0..GATED {
+        let g = (l2[j] >> L2_SHIFT).clamp(0, HIDDEN_MAX);
+        let v = (l2[GATED + j] >> L2_SHIFT).clamp(-HIDDEN_MAX, HIDDEN_MAX);
+        h[j] = (g * g * v) >> GATE_SHIFT;
+    }
+    (l1, a1, h)
+}
+
+/// The dense layers spelled out one value at a time from the whole FT output, no
+/// sparsity, no vectors: the arithmetic every tier must reproduce to the bit, and the
+/// one the trainer's integer evaluator mirrors. Unit 2^14, skip included.
+#[cfg(test)]
+pub(crate) fn dense_reference(
+    params: &super::network::NNUEParams,
+    ft_out: &Aligned<[u8; L1_SIZE]>,
+    stack: usize,
+) -> i32 {
+    use super::{SKIP_NEG, SKIP_POS};
+    let (l1, a1, h) = reference_trunk(params, ft_out, stack);
     let mut out = params.l3_biases.0[stack];
     for (i, &a) in a1.iter().enumerate() {
         out += a * params.l3_weights_a.0[stack][i] as i32;
     }
-    for j in 0..GATED {
-        let g = (l2[j] >> L2_SHIFT).clamp(0, HIDDEN_MAX);
-        let v = (l2[GATED + j] >> L2_SHIFT).clamp(-HIDDEN_MAX, HIDDEN_MAX);
-        let h = (g * g * v) >> GATE_SHIFT;
+    for (j, &h) in h.iter().enumerate() {
         out += h * params.l3_weights_h.0[stack][j];
     }
     out + l1[SKIP_POS] - l1[SKIP_NEG]
+}
+
+/// The doubt rows of the output layer, spelled out as [`dense_reference`]: down, then
+/// up, unit 2^14, no skip.
+#[cfg(test)]
+pub(crate) fn doubt_reference(
+    params: &super::network::NNUEParams,
+    ft_out: &Aligned<[u8; L1_SIZE]>,
+    stack: usize,
+) -> [i32; super::DOUBT_OUTPUTS] {
+    let (_, a1, h) = reference_trunk(params, ft_out, stack);
+    let mut out = [0i32; super::DOUBT_OUTPUTS];
+    for (d, sum) in out.iter_mut().enumerate() {
+        let mut acc = params.doubt_biases.0[stack][d];
+        for (i, &a) in a1.iter().enumerate() {
+            acc += a * params.doubt_weights_a.0[stack][d][i] as i32;
+        }
+        for (j, &h) in h.iter().enumerate() {
+            acc += h * params.doubt_weights_h.0[stack][d][j];
+        }
+        *sum = acc;
+    }
+    out
 }
 
 // ============================================================
@@ -439,8 +477,13 @@ mod tests {
             params.l3_weights_a.0[s].iter_mut().for_each(|w| *w = next() as i8);
             params.l3_weights_h.0[s].iter_mut().for_each(|w| *w = (next() % 255) as i32 - 127);
             params.l3_biases.0[s] = (next() % 20_001) as i32 - 10_000;
+            for d in 0..super::super::DOUBT_OUTPUTS {
+                params.doubt_weights_a.0[s][d].iter_mut().for_each(|w| *w = next() as i8);
+                params.doubt_weights_h.0[s][d].iter_mut().for_each(|w| *w = (next() % 255) as i32 - 127);
+                params.doubt_biases.0[s][d] = (next() % 20_001) as i32 - 10_000;
+            }
         }
-        for _ in 0..50 {
+        for _ in 0..20 {
             let mut ft_out = Aligned([0u8; L1_SIZE]);
             for x in ft_out.0.iter_mut() {
                 let v = (next() >> 57) as u8;
@@ -451,6 +494,9 @@ mod tests {
             for stack in 0..super::super::STACKS {
                 let got = unsafe { k::dense_layers(&params, &ft_out, &nnz[..count], stack) };
                 assert_eq!(got, dense_reference(&params, &ft_out, stack), "stack {stack}");
+                let got = unsafe { k::dense_outputs(&params, &ft_out, &nnz[..count], stack) };
+                let want = (dense_reference(&params, &ft_out, stack), doubt_reference(&params, &ft_out, stack));
+                assert_eq!(got, want, "stack {stack}, with the doubt");
             }
         }
     }

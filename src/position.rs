@@ -252,7 +252,12 @@ pub struct Position {
 }
 
 /// Saved states a position can hold: a game, plus the deepest search on top of it.
+#[cfg(not(feature = "embedded"))]
 const HISTORY_LEN: usize = 1024;
+/// A small machine's (`embedded`): half, so that every copy of a position weighs 45 KB
+/// rather than 90 — still a trimmed game ([`REBASE_PLY`]) plus a full-depth search.
+#[cfg(feature = "embedded")]
+const HISTORY_LEN: usize = 512;
 
 /// Past this many saved states [`Position::rebase_history`] trims the game history.
 /// Far enough below [`HISTORY_LEN`] for a full-depth search on top of it, and high

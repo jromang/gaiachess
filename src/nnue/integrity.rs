@@ -28,9 +28,9 @@
 use super::features::KING_BUCKETS;
 use super::network::{FILE_PERM, NNUE_FILE_SIZE};
 use super::{
-    A1_SIZE, FT_QUANT, FT_SHIFT, GATE_SHIFT, KING_BUCKET_COUNT, L1_OUT, L1_SHIFT, L1_SIZE,
-    L1_SQR_SHIFT, L2_OUT, L2_SHIFT, L3_IN, PAWN_PAIR_SIZE, PSQ_PER_BLOCK, PSQ_SIZE, QUEEN_STATES,
-    SKIP_NEG, SKIP_POS, STACK_SCHEME, STACKS, THREAT_INPUT_SIZE,
+    A1_SIZE, DOUBT_OUTPUTS, FT_QUANT, FT_SHIFT, GATE_SHIFT, KING_BUCKET_COUNT, L1_OUT, L1_SHIFT,
+    L1_SIZE, L1_SQR_SHIFT, L2_OUT, L2_SHIFT, L3_IN, PAWN_PAIR_SIZE, PSQ_PER_BLOCK, PSQ_SIZE,
+    PSQ_STATES, SKIP_NEG, SKIP_POS, STACK_SCHEME, STACKS, THREAT_INPUT_SIZE,
 };
 
 /// Size of the integrity footer appended to the payload.
@@ -68,16 +68,16 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
 
 /// FNV-1a digest of the canonical architecture tuple, computed at compile
 /// time from the engine's own constants. The trainer computes the same tuple
-/// from ITS constants (tools/trainer8); the golden tests on both sides pin
+/// from ITS constants (tools/trainer9); the golden tests on both sides pin
 /// the same literal, so a legitimate architecture change is a conscious
 /// two-sided update while an accidental drift fails `cargo test` on the
 /// drifting side.
 ///
 /// Tuple, in order: PSQ_SIZE, THREAT_INPUT_SIZE, PAWN_PAIR_SIZE, L1_SIZE,
-/// L1_OUT, A1_SIZE, L2_OUT, L3_IN, STACKS, KING_BUCKET_COUNT, QUEEN_STATES,
+/// L1_OUT, A1_SIZE, L2_OUT, L3_IN, STACKS, KING_BUCKET_COUNT, PSQ_STATES,
 /// PSQ_PER_BLOCK, FT_QUANT, FT_SHIFT, L1_SHIFT, L1_SQR_SHIFT, L2_SHIFT,
-/// GATE_SHIFT, SKIP_POS, SKIP_NEG, the 64 KING_BUCKETS entries, the 3
-/// STACK_SCHEME entries, the 8 FILE_PERM entries. Each value hashed as a
+/// GATE_SHIFT, SKIP_POS, SKIP_NEG, DOUBT_OUTPUTS, the 64 KING_BUCKETS entries,
+/// the 5 STACK_SCHEME entries, the 8 FILE_PERM entries. Each value hashed as a
 /// little-endian u32.
 pub const ARCH_HASH: u32 = {
     let mut h = FNV32_OFFSET;
@@ -91,7 +91,7 @@ pub const ARCH_HASH: u32 = {
     h = h32(h, L3_IN as u32);
     h = h32(h, STACKS as u32);
     h = h32(h, KING_BUCKET_COUNT as u32);
-    h = h32(h, QUEEN_STATES as u32);
+    h = h32(h, PSQ_STATES as u32);
     h = h32(h, PSQ_PER_BLOCK as u32);
     h = h32(h, FT_QUANT as u32);
     h = h32(h, FT_SHIFT as u32);
@@ -101,6 +101,7 @@ pub const ARCH_HASH: u32 = {
     h = h32(h, GATE_SHIFT as u32);
     h = h32(h, SKIP_POS as u32);
     h = h32(h, SKIP_NEG as u32);
+    h = h32(h, DOUBT_OUTPUTS as u32);
     let mut i = 0;
     while i < KING_BUCKETS.len() {
         h = h32(h, KING_BUCKETS[i] as u32);
@@ -180,7 +181,7 @@ pub fn declared_hash(len: usize, tail: &[u8]) -> Option<u64> {
 }
 
 /// Build the 16-byte footer for a payload (test helper; the trainer has its
-/// own mirror implementation in tools/trainer8).
+/// own mirror implementation in tools/trainer9).
 pub fn footer(payload: &[u8]) -> [u8; FOOTER_SIZE] {
     debug_assert!(payload.len() == NNUE_FILE_SIZE);
     let mut f = [0u8; FOOTER_SIZE];
@@ -194,13 +195,13 @@ pub fn footer(payload: &[u8]) -> [u8; FOOTER_SIZE] {
 mod tests {
     use super::*;
 
-    /// Pins the architecture digest. tools/trainer8 pins the SAME literal
+    /// Pins the architecture digest. tools/trainer9 pins the SAME literal
     /// from its own constants: change one side's architecture and its golden
     /// test fails before any network is ever exported or loaded. A
     /// legitimate architecture change updates both literals consciously.
     #[test]
     fn the_architecture_digest_is_pinned_on_both_sides() {
-        assert_eq!(ARCH_HASH, 0x9562_1179, "update tools/trainer8 in lockstep");
+        assert_eq!(ARCH_HASH, 0x0453_70d6, "update tools/trainer9 in lockstep");
     }
 
     /// A payload of `NNUE_FILE_SIZE` patterned bytes with a believable output scale.

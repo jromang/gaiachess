@@ -104,6 +104,8 @@ impl LargeMem {
         if len >= HUGE_PAGE {
             LIVE[backing as usize].fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        record::note(true, len);
         LargeMem {
             ptr,
             len,
@@ -136,6 +138,8 @@ impl Drop for LargeMem {
             let before = LIVE[self.backing as usize].fetch_sub(1, Ordering::Relaxed);
             debug_assert!(before > 0, "LargeMem: a block released twice");
         }
+        #[cfg(test)]
+        record::note(false, self.len);
         // SAFETY: the block came from `sys::alloc` with exactly these figures.
         unsafe { sys::free(self.ptr, self.mapped, self.backing) };
     }
@@ -498,6 +502,44 @@ mod sys {
     }
 }
 
+/// The blocks one thread allocates and releases, in order, while it records (tests only):
+/// what the thread pool's allocations are checked against. Every large table goes
+/// through [`LargeMem`], and on a machine without virtual memory each is a block of the
+/// global allocator.
+#[cfg(test)]
+pub(crate) mod record {
+    use std::cell::RefCell;
+
+    /// A block allocated, or released, and its size in bytes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Event {
+        pub alloc: bool,
+        pub len: usize,
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+    }
+
+    /// Records this thread's blocks until [`stop`].
+    pub fn start() {
+        EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The blocks this thread allocated and released since [`start`].
+    pub fn stop() -> Vec<Event> {
+        EVENTS.with(|events| events.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn note(alloc: bool, len: usize) {
+        let _ = EVENTS.try_with(|events| {
+            if let Some(events) = events.borrow_mut().as_mut() {
+                events.push(Event { alloc, len });
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +555,31 @@ mod tests {
         assert!(!wants_giga_pages(16, 1));
         assert!(!wants_giga_pages(usize::MAX - 1, usize::MAX));
         assert!(wants_giga_pages(usize::MAX, usize::MAX));
+    }
+
+    /// A recording thread sees its own blocks, in order, and no other thread's.
+    #[test]
+    fn a_recording_thread_sees_its_own_blocks_in_order() {
+        use record::Event;
+        record::start();
+        let first = LargeMem::zeroed(4096, false);
+        let second = LargeMem::zeroed(3, false);
+        drop(first);
+        std::thread::spawn(|| drop(LargeMem::zeroed(5, false)))
+            .join()
+            .unwrap();
+        drop(second);
+        let events = record::stop();
+        let event = |alloc, len| Event { alloc, len };
+        let expected = [
+            event(true, 4096),
+            event(true, 3),
+            event(false, 4096),
+            event(false, 3),
+        ];
+        assert_eq!(events, expected);
+        drop(LargeMem::zeroed(7, false));
+        assert!(record::stop().is_empty(), "recorded after the stop");
     }
 
     #[test]

@@ -30,7 +30,7 @@ macro_rules! outerr {
     ($($arg:tt)*) => { $crate::out::diagnostic(format!($($arg)*)) };
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "embedded")))]
 mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
@@ -167,7 +167,52 @@ mod imp {
     }
 }
 
+/// A small machine's build (`embedded`), which has no terminal: its host hands the
+/// engine a function the lines go to ([`set_sink`]), protocol and diagnostics alike, and
+/// without one they are dropped.
+#[cfg(all(not(target_arch = "wasm32"), feature = "embedded"))]
+mod imp {
+    use std::sync::Mutex;
+
+    /// Where the lines go. Held across a group of lines, so that no other thread's line
+    /// lands in the middle of it.
+    type Sink = Box<dyn Fn(&str) + Send>;
+    static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+    /// Hands every line from now on to `sink`; `None` drops them.
+    pub fn set_sink(sink: Option<Sink>) {
+        *SINK.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub fn set_debug_log(_path: &str) -> Result<(), String> {
+        Err("Debug Log File is not available in an embedded build".into())
+    }
+
+    pub fn log_input(_s: &str) {}
+
+    pub fn line(s: String) {
+        if let Some(sink) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            sink(&s);
+        }
+    }
+
+    pub fn lines(lines: &[String]) {
+        if let Some(sink) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            for line in lines {
+                sink(line);
+            }
+        }
+    }
+
+    pub fn diagnostic(s: String) {
+        line(s);
+    }
+}
+
 pub use imp::{diagnostic, line, lines, log_input, set_debug_log};
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "embedded"))]
+pub use imp::set_sink;
 
 #[cfg(target_arch = "wasm32")]
 pub use imp::drain;

@@ -1,6 +1,6 @@
 //! Network parameters struct and loading.
 //!
-//! Network file (GaiaNet-T7): the fields of `NNUEParams` end to end, byte for byte,
+//! Network file (GaiaNet-T9): the fields of `NNUEParams` end to end, byte for byte,
 //! `NNUE_FILE_SIZE` bytes, then the 16-byte integrity footer.
 //!
 //! Loading:
@@ -18,11 +18,12 @@
 //! are widened by an `unpack` that interleaves as `packus` does, so they are held in
 //! logical order on every tier.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use crate::atomic64::AtomicU64;
 use std::cell::OnceCell;
 use std::sync::{Mutex, OnceLock};
 
-use super::{A1_SIZE, GATED, L1_OUT, L1_SIZE, L2_OUT, PSQ_SIZE, STACKS, THREAT_INPUT_SIZE};
+use super::{A1_SIZE, DOUBT_OUTPUTS, GATED, L1_OUT, L1_SIZE, L2_OUT, PSQ_SIZE, STACKS, THREAT_INPUT_SIZE};
 
 // ============================================================
 // Aligned wrapper for SIMD-friendly memory
@@ -84,14 +85,18 @@ const _: () = assert!(size_of::<ThreatRow>() == L1_SIZE);
 /// All arrays are 64-byte aligned and all field sizes are multiples of 64 bytes, so
 /// the struct is the file's payload byte for byte.
 ///
-/// Architecture: K32Q2 piece squares + pawn pairs + threats (i8) → FT 1024 →
+/// Architecture: K32H3 piece squares + pawn pairs + threats (i8) → FT 1024 →
 ///   L1 (1024→32, dpbusd) → [x², x] → u8[64] →
 ///   L2 (64→64, dpbusd) → h = g² · v, i32[32] →
-///   L3 (u8[64] and h[32] → 1) + skip, × 32 stacks → centipawns
+///   L3 (u8[64] and h[32] → 1) + skip, × 192 stacks → centipawns;
+///   two more rows of L3 per stack give the doubt, down and up.
+///
+/// A stack the training data never shows holds a copy of the nearest one that it
+/// does: every one of the 192 is there to be read.
 #[repr(C, align(64))]
 pub struct NNUEParams {
     /// Piece-square feature transformer rows: `[psq_feature]`, each `L1_SIZE` i8
-    /// weights. PSQ_SIZE = 64 blocks × 704 = 45,056 features.
+    /// weights. PSQ_SIZE = 96 blocks × 704 = 67,584 features.
     pub ft_psq_weights: Aligned<[ThreatRow; PSQ_SIZE]>,
 
     /// Threat feature transformer rows: `[threat_feature]`, each `L1_SIZE` i8
@@ -126,7 +131,15 @@ pub struct NNUEParams {
     /// L3 biases per stack, unit 2^14.
     pub l3_biases: Aligned<[i32; STACKS]>,
 
-    /// Network metadata: `[0]` the output scale (centipawns per unit), the rest zero.
+    /// The doubt rows of L3, down then up, laid out as the evaluation's: weights on
+    /// the L1 activations (×128), on the gated L2 outputs, and biases (unit 2^14).
+    pub doubt_weights_a: Aligned<[[[i8; A1_SIZE]; DOUBT_OUTPUTS]; STACKS]>,
+    pub doubt_weights_h: Aligned<[[[i32; GATED]; DOUBT_OUTPUTS]; STACKS]>,
+    pub doubt_biases: Aligned<[[i32; DOUBT_OUTPUTS]; STACKS]>,
+
+    /// Network metadata: `[0]` the output scale (centipawns per unit), `[1]` the
+    /// doubt scale (internal score units per unit; 0 when the doubt rows were not
+    /// trained), the rest zero.
     pub meta: Aligned<[i32; 16]>,
 }
 
@@ -141,11 +154,14 @@ pub const NNUE_FILE_SIZE: usize = PSQ_SIZE * L1_SIZE                  // ft_psq_
     + STACKS * A1_SIZE                                 // l3_weights_a: i8
     + STACKS * GATED * 4                               // l3_weights_h: i32
     + STACKS * 4                                       // l3_biases: i32
+    + STACKS * DOUBT_OUTPUTS * A1_SIZE                 // doubt_weights_a: i8
+    + STACKS * DOUBT_OUTPUTS * GATED * 4               // doubt_weights_h: i32
+    + STACKS * DOUBT_OUTPUTS * 4                       // doubt_biases: i32
     + 16 * 4; // meta: i32
 
 const _: () = assert!(
-    NNUE_FILE_SIZE == 113_250_496,
-    "NNUE_FILE_SIZE must be 113,250,496"
+    NNUE_FILE_SIZE == 142_385_472,
+    "NNUE_FILE_SIZE must be 142,385,472"
 );
 // The file is the struct, byte for byte.
 const _: () = assert!(NNUE_FILE_SIZE == size_of::<NNUEParams>());
@@ -180,6 +196,13 @@ impl NNUEParams {
     pub fn output_scale(&self) -> i32 {
         let scale = self.meta.0[0];
         if scale == 0 { super::NETWORK_SCALE } else { scale }
+    }
+
+    /// Internal score units per unit of the doubt rows, as the network file declares
+    /// it; 0 for a network whose doubt rows were not trained.
+    #[inline]
+    pub fn doubt_scale(&self) -> i32 {
+        self.meta.0[1]
     }
 }
 
@@ -279,7 +302,7 @@ fn transform_fingerprint() -> u32 {
     })
 }
 
-/// Digest of everything that decides what the 38 MB of memory look like,
+/// Digest of everything that decides what the image in memory looks like,
 /// beyond the architecture (which `integrity::ARCH_HASH` already names).
 ///
 /// Two binaries may share one image only if they agree here: same struct
@@ -303,6 +326,9 @@ pub(crate) const LAYOUT_HASH: u32 = {
     h = h32(h, std::mem::offset_of!(NNUEParams, l3_weights_a) as u32);
     h = h32(h, std::mem::offset_of!(NNUEParams, l3_weights_h) as u32);
     h = h32(h, std::mem::offset_of!(NNUEParams, l3_biases) as u32);
+    h = h32(h, std::mem::offset_of!(NNUEParams, doubt_weights_a) as u32);
+    h = h32(h, std::mem::offset_of!(NNUEParams, doubt_weights_h) as u32);
+    h = h32(h, std::mem::offset_of!(NNUEParams, doubt_biases) as u32);
     h = h32(h, std::mem::offset_of!(NNUEParams, meta) as u32);
     h32(h, IMAGE_FORMAT_VERSION)
 };
@@ -526,8 +552,14 @@ pub(crate) fn random_network_bytes(seed: u64) -> Vec<u8> {
         params.l3_weights_a.0[s].iter_mut().for_each(|w| *w = next() as i8);
         params.l3_weights_h.0[s].iter_mut().for_each(|w| *w = (next() % 255) as i32 - 127);
         params.l3_biases.0[s] = (next() % 20_001) as i32 - 10_000;
+        for d in 0..DOUBT_OUTPUTS {
+            params.doubt_weights_a.0[s][d].iter_mut().for_each(|w| *w = next() as i8);
+            params.doubt_weights_h.0[s][d].iter_mut().for_each(|w| *w = (next() % 255) as i32 - 127);
+            params.doubt_biases.0[s][d] = (next() % 20_001) as i32 - 10_000;
+        }
     }
     params.meta.0[0] = super::NETWORK_SCALE;
+    params.meta.0[1] = super::DOUBT_SCALE;
     // SAFETY: the struct is plain integer arrays, its bytes are the file's payload.
     let bytes = unsafe {
         std::slice::from_raw_parts(params.as_ref() as *const NNUEParams as *const u8, NNUE_FILE_SIZE)

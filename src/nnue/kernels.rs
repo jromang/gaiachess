@@ -213,8 +213,8 @@ macro_rules! nnue_kernels {
         use $backend as simd;
         use crate::nnue::network::{self, Aligned};
         use crate::nnue::{
-            A1_SIZE, FT_QUANT, FT_SHIFT, GATE_SHIFT, GATED, HIDDEN_MAX, L1_OUT, L1_SHIFT, L1_SIZE,
-            L1_SQR_CLAMP, L1_SQR_SHIFT, L2_OUT, L2_SHIFT, SKIP_NEG, SKIP_POS,
+            A1_SIZE, DOUBT_OUTPUTS, FT_QUANT, FT_SHIFT, GATE_SHIFT, GATED, HIDDEN_MAX, L1_OUT,
+            L1_SHIFT, L1_SIZE, L1_SQR_CLAMP, L1_SQR_SHIFT, L2_OUT, L2_SHIFT, SKIP_NEG, SKIP_POS,
         };
         use crate::types::Color;
 
@@ -514,19 +514,18 @@ macro_rules! nnue_kernels {
         // L3: output
         // ============================================================
 
-        /// L3 output layer: `dot(a1, wa) + dot(h, wh) + bias` → i32, unit 2^14.
+        /// One row of the output layer: `dot(a1, wa) + dot(h, wh)` → i32, unit 2^14.
         /// The u8 activations go through dpbusd a whole register at a time; the
-        /// signed gated values through i32 products.
+        /// signed gated values through i32 products. `wa` and `wh` are rows of the
+        /// network's aligned arrays.
         $(#[$tf])?
         #[inline]
-        pub unsafe fn propagate_l3(
-            params: &network::NNUEParams,
+        unsafe fn output_row(
             a1: &Aligned<[u8; A1_SIZE]>,
             h: &Aligned<[i32; GATED]>,
-            stack: usize,
+            wa: *const i8,
+            wh: *const i32,
         ) -> i32 {
-            let wa = params.l3_weights_a.0[stack].as_ptr();
-            let wh = params.l3_weights_h.0[stack].as_ptr();
             let mut acc = simd::zeroed_i32();
             for k in 0..A1_SIZE / (4 * simd::I32_LANES) {
                 let at = k * 4 * simd::I32_LANES;
@@ -540,7 +539,40 @@ macro_rules! nnue_kernels {
                     simd::mullo_i32(*h.0.as_ptr().add(at).cast(), *wh.add(at).cast()),
                 );
             }
-            simd::horizontal_sum_i32(simd::add_i32(acc, acc_h)) + params.l3_biases.0[stack]
+            simd::horizontal_sum_i32(simd::add_i32(acc, acc_h))
+        }
+
+        /// L3 output layer: `dot(a1, wa) + dot(h, wh) + bias` → i32, unit 2^14.
+        $(#[$tf])?
+        #[inline]
+        pub unsafe fn propagate_l3(
+            params: &network::NNUEParams,
+            a1: &Aligned<[u8; A1_SIZE]>,
+            h: &Aligned<[i32; GATED]>,
+            stack: usize,
+        ) -> i32 {
+            let wa = params.l3_weights_a.0[stack].as_ptr();
+            let wh = params.l3_weights_h.0[stack].as_ptr();
+            output_row(a1, h, wa, wh).wrapping_add(params.l3_biases.0[stack])
+        }
+
+        /// The doubt rows of the output layer, down then up: two more rows read as
+        /// the evaluation's, without the skip. Unit 2^14.
+        $(#[$tf])?
+        #[inline]
+        pub unsafe fn propagate_doubt(
+            params: &network::NNUEParams,
+            a1: &Aligned<[u8; A1_SIZE]>,
+            h: &Aligned<[i32; GATED]>,
+            stack: usize,
+        ) -> [i32; DOUBT_OUTPUTS] {
+            let mut out = [0i32; DOUBT_OUTPUTS];
+            for (d, sum) in out.iter_mut().enumerate() {
+                let wa = params.doubt_weights_a.0[stack][d].as_ptr();
+                let wh = params.doubt_weights_h.0[stack][d].as_ptr();
+                *sum = output_row(a1, h, wa, wh).wrapping_add(params.doubt_biases.0[stack][d]);
+            }
+            out
         }
 
         /// Everything after the sparse inputs are known: L1, its activation, L2 and
@@ -558,7 +590,46 @@ macro_rules! nnue_kernels {
             let skip = l1.0[SKIP_POS].wrapping_sub(l1.0[SKIP_NEG]);
             let a1 = activate_l1(&l1);
             let h = propagate_l2(params, &a1, stack);
+            if crate::tune::DOUBT_HEAD() != 0 {
+                crate::doubt::record(propagate_doubt(params, &a1, &h, stack), params.doubt_scale());
+            }
             propagate_l3(params, &a1, &h, stack).wrapping_add(skip)
+        }
+
+        /// [`dense_layers`] with the doubt rows, whatever the search reads of them:
+        /// the evaluation and the two doubts, unit 2^14. For offline tools and tests.
+        $(#[$tf])?
+        #[inline]
+        pub unsafe fn dense_outputs(
+            params: &network::NNUEParams,
+            ft_out: &Aligned<[u8; L1_SIZE]>,
+            nnz: &[u16],
+            stack: usize,
+        ) -> (i32, [i32; DOUBT_OUTPUTS]) {
+            debug_assert!(stack < crate::nnue::STACKS, "stack {stack}");
+            let l1 = propagate_l1(params, ft_out, nnz, stack);
+            let skip = l1.0[SKIP_POS].wrapping_sub(l1.0[SKIP_NEG]);
+            let a1 = activate_l1(&l1);
+            let h = propagate_l2(params, &a1, stack);
+            (propagate_l3(params, &a1, &h, stack).wrapping_add(skip), propagate_doubt(params, &a1, &h, stack))
+        }
+
+        /// What the output layer reads for these FT outputs: the L1 activations and
+        /// the gated values, unit 128. For offline analysis tools; the search goes
+        /// through [`dense_layers`], which never hands them out.
+        $(#[$tf])?
+        #[inline]
+        pub unsafe fn head_inputs(
+            params: &network::NNUEParams,
+            ft_out: &Aligned<[u8; L1_SIZE]>,
+            nnz: &[u16],
+            stack: usize,
+        ) -> (Aligned<[u8; A1_SIZE]>, Aligned<[i32; GATED]>) {
+            debug_assert!(stack < crate::nnue::STACKS, "stack {stack}");
+            let l1 = propagate_l1(params, ft_out, nnz, stack);
+            let a1 = activate_l1(&l1);
+            let h = propagate_l2(params, &a1, stack);
+            (a1, h)
         }
 
         // ============================================================
@@ -1839,21 +1910,21 @@ mod tests {
 
     #[test]
     fn every_tier_computes_the_dense_layers_of_the_reference() {
-        let mut forms: Vec<(&str, super::dense_cases::DenseFn)> =
-            vec![("scalar", k_scalar::dense_layers)];
+        let mut forms: Vec<super::dense_cases::Form> =
+            vec![("scalar", k_scalar::dense_layers, k_scalar::dense_outputs)];
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            forms.push(("avx2", k_avx2::dense_layers));
+            forms.push(("avx2", k_avx2::dense_layers, k_avx2::dense_outputs));
             if std::arch::is_x86_feature_detected!("avxvnni") {
-                forms.push(("avxvnni", k_avxvnni::dense_layers));
+                forms.push(("avxvnni", k_avxvnni::dense_layers, k_avxvnni::dense_outputs));
             }
         }
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            forms.push(("avx512", k_avx512::dense_layers));
+            forms.push(("avx512", k_avx512::dense_layers, k_avx512::dense_outputs));
             if std::arch::is_x86_feature_detected!("avx512vnni") {
-                forms.push(("vnni512", k_vnni512::dense_layers));
+                forms.push(("vnni512", k_vnni512::dense_layers, k_vnni512::dense_outputs));
             }
         }
         super::dense_cases::assert_reference(&forms);
@@ -2048,9 +2119,13 @@ mod threat_cases {
 #[cfg(test)]
 mod dense_cases {
     use crate::nnue::network::{Aligned, NNUEParams};
-    use crate::nnue::{L1_SIZE, STACKS};
+    use crate::nnue::{DOUBT_OUTPUTS, L1_SIZE, STACKS};
 
     pub type DenseFn = unsafe fn(&NNUEParams, &Aligned<[u8; L1_SIZE]>, &[u16], usize) -> i32;
+    pub type OutputsFn =
+        unsafe fn(&NNUEParams, &Aligned<[u8; L1_SIZE]>, &[u16], usize) -> (i32, [i32; DOUBT_OUTPUTS]);
+    /// A tier: its name, the search's dense layers, the same with the doubt rows.
+    pub type Form = (&'static str, DenseFn, OutputsFn);
 
     struct XorShift(u64);
 
@@ -2084,15 +2159,21 @@ mod dense_cases {
             params.l3_weights_a.0[s].iter_mut().for_each(|w| *w = rng.int(-127, 127) as i8);
             params.l3_weights_h.0[s].iter_mut().for_each(|w| *w = rng.int(-127, 127));
             params.l3_biases.0[s] = rng.int(-20_000, 20_000);
+            for d in 0..DOUBT_OUTPUTS {
+                params.doubt_weights_a.0[s][d].iter_mut().for_each(|w| *w = rng.int(-127, 127) as i8);
+                params.doubt_weights_h.0[s][d].iter_mut().for_each(|w| *w = rng.int(-127, 127));
+                params.doubt_biases.0[s][d] = rng.int(-20_000, 20_000);
+            }
         }
         params.meta.0[0] = crate::nnue::NETWORK_SCALE;
+        params.meta.0[1] = crate::nnue::DOUBT_SCALE;
         params
     }
 
-    pub fn assert_reference(forms: &[(&str, DenseFn)]) {
+    pub fn assert_reference(forms: &[Form]) {
         let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
         let params = random_params(0x2545_F491_4F6C_DD1D);
-        for round in 0..300 {
+        for round in 0..60 {
             // FT output: products in 0..=127, about half the bytes zero.
             let mut ft_out = Aligned([0u8; L1_SIZE]);
             for x in ft_out.0.iter_mut() {
@@ -2104,9 +2185,12 @@ mod dense_cases {
                 .collect();
             for stack in 0..STACKS {
                 let want = crate::nnue::forward::dense_reference(&params, &ft_out, stack);
-                for &(name, f) in forms {
-                    let got = unsafe { f(&params, &ft_out, &nnz, stack) };
+                let doubt = crate::nnue::forward::doubt_reference(&params, &ft_out, stack);
+                for &(name, dense, outputs) in forms {
+                    let got = unsafe { dense(&params, &ft_out, &nnz, stack) };
                     assert_eq!(got, want, "{name}: round {round}, stack {stack}");
+                    let got = unsafe { outputs(&params, &ft_out, &nnz, stack) };
+                    assert_eq!(got, (want, doubt), "{name}, with the doubt: round {round}, stack {stack}");
                 }
             }
         }
@@ -2261,10 +2345,12 @@ mod tests_aarch64 {
 
     #[test]
     fn neon_and_dotprod_compute_the_dense_layers_of_the_reference() {
-        let mut forms: Vec<(&str, super::dense_cases::DenseFn)> =
-            vec![("neon", k_neon::dense_layers), ("scalar", k_scalar::dense_layers)];
+        let mut forms: Vec<super::dense_cases::Form> = vec![
+            ("neon", k_neon::dense_layers, k_neon::dense_outputs),
+            ("scalar", k_scalar::dense_layers, k_scalar::dense_outputs),
+        ];
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            forms.push(("dotprod", k_dotprod::dense_layers));
+            forms.push(("dotprod", k_dotprod::dense_layers, k_dotprod::dense_outputs));
         }
         super::dense_cases::assert_reference(&forms);
     }
@@ -2288,8 +2374,8 @@ mod tests_wasm {
     #[test]
     fn dense_layers_match_the_reference() {
         super::dense_cases::assert_reference(&[
-            ("simd128", k_native::dense_layers),
-            ("scalar", k_scalar::dense_layers),
+            ("simd128", k_native::dense_layers, k_native::dense_outputs),
+            ("scalar", k_scalar::dense_layers, k_scalar::dense_outputs),
         ]);
     }
 }

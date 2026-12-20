@@ -30,10 +30,12 @@ jobs:
           # full text, so the loss happened past the shell. --notes-file round-trips
           # byte for byte.
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          ## What's new in 4.5.1
+          ## What's new in 4.5.2
 
-          - **Windows studio**: it no longer crashes at startup with "thread 'main' has overflowed its stack".
-          - Same engine and network as 4.5.0 (`gaianet-t7-t8`): the 4.5.0 notes describe the studio, the new network and the search changes.
+          - **New network** (`gaianet-t9`): a new architecture, GaiaNet-T9. Its first layer also knows which heavy pieces are left on the board, and its output is chosen among 192 heads instead of 32, by piece count, queens, pawn layout and officers.
+          - **Stronger search**: a draw by repetition that the side to move can force is now learned by the evaluation correction; late-move reductions and their follow-up adjustments work in fractions of a ply; a null move that fails by a small margin shortens the rest of the node; the pawn-structure correction depends on which sides still have a queen; refined move ordering and transposition-table cutoffs.
+          - **Studio for Linux**: the `studio` interface now ships for Linux x86-64 too (glibc 2.35 or later: Ubuntu 22.04, Debian 12 and newer).
+          - The win/draw/loss figures shown during analysis are recalibrated for the new network.
 
           ## Download
 
@@ -46,7 +48,7 @@ jobs:
           | `universal` | Windows / Linux x86-64 | Any CPU from ~2013 (Intel Haswell+, AMD Zen+) |
           | `compat` | Windows / Linux x86-64 | Any x86-64 CPU (2003+) |
           | `console` | Windows x86-64 | ChessBase GUIs (Fritz, ChessBase...) — same engine as `universal`, without the built-in board |
-          | `studio` | Windows x86-64 / macOS | The studio interface — a path-traced 3D board, analysis, game review — with the same engine as `universal` / `apple-silicon`; needs OpenGL 3.3. On Windows with an NVIDIA RTX card, the board is traced and denoised by OptiX (OpenGL elsewhere, or by choice in Appearance → Renderer) |
+          | `studio` | Windows / Linux x86-64 / macOS | The studio interface — a path-traced 3D board, analysis, game review — with the same engine as `universal` / `apple-silicon`; needs OpenGL 3.3. On Windows and Linux with an NVIDIA RTX card, the board is traced and denoised by OptiX (OpenGL elsewhere, or by choice in Appearance → Renderer) |
           | `neon` | Linux ARM64 | RPi 4+, Graviton... |
           | `android-neon` | Android ARM64 | Android chess GUIs (DroidFish...), Termux |
           | `apple-silicon` | macOS | M1 and later |
@@ -170,6 +172,75 @@ jobs:
           echo "=== Uploading Linux x86-64 binaries ==="
           ls -lh output/
           gh release upload "$TAG" output/gaiachess-linux-* --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ================================================================
+  # Job 1b: Linux x86-64 studio (runtime dispatch, PGO)
+  # ================================================================
+  # The studio has a job of its own, on the older Ubuntu. Built on 24.04 it would ask
+  # for glibc 2.39 and not start on Debian 12 or Ubuntu 22.04: Rust's std links
+  # pidfd_spawnp (2.39) into any program that spawns a process, and the studio spawns
+  # its engine; glibc 2.38's headers also turn atoi into __isoc23_strtol. universal
+  # and compat spawn nothing, and ask for 2.34 from 24.04.
+  linux-studio:
+    needs: create-release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1  # rust-toolchain.toml's
+          components: llvm-tools-preview
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libasound2-dev
+
+      # Same pinned action and version as the linux-x86 job.
+      - name: Setup Intel SDE
+        uses: petarpetrovt/setup-sde@6d2773bc0ef3005fd52e0ae0bb91782321793aec # v6.0
+        with:
+          environmentVariableName: SDE_PATH
+          sdeVersion: 10.13.1
+
+      - name: Download net
+        run: |
+          NET=$(grep '^DEFAULT_NET=' defaults.conf | head -1 | sed 's/DEFAULT_NET=//;s/"//g')
+          mkdir -p $(dirname "$NET")
+          curl --fail --retry 3 -L -o "$NET" "https://huggingface.co/jromanghf/gaiachess-networks/resolve/main/$(basename $NET)"
+
+      # The board traced and denoised by OptiX on an NVIDIA card, by OpenGL elsewhere:
+      # nvcc and the OptiX headers, under NVIDIA's licences, fetched at build time
+      # (never in the repository). Same script and versions as the Windows job.
+      - name: Fetch nvcc and the OptiX headers
+        run: ./tools/pgo/fetch-optix.sh "$RUNNER_TEMP/optix"
+
+      - name: Build the studio (PGO)
+        run: |
+          export OUTPUT_DIR="$GITHUB_WORKSPACE/output"
+          ./tools/pgo/build-release.sh --studio-only
+        env:
+          PGO_SDE: require
+
+      # The reason this job exists: fail rather than publish a studio that a Debian 12
+      # or Ubuntu 22.04 machine refuses to load.
+      - name: Check the glibc it asks for
+        run: |
+          NEWEST=$(objdump -T output/gaiachess-linux-studio | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
+          echo "newest glibc symbol: $NEWEST"
+          printf '%s\n' "$NEWEST" GLIBC_2.35 | sort -CV || { echo "the studio needs more than glibc 2.35"; exit 1; }
+
+      - name: Upload binary to release
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          ls -lh output/
+          gh release upload "$TAG" output/gaiachess-linux-studio --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

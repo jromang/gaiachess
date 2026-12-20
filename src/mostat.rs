@@ -8,7 +8,8 @@
 
 #[cfg(feature = "stats")]
 mod counters {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
+    use crate::atomic64::AtomicU64;
 
     pub const NB: usize = 5;
     pub const NH: usize = 7;
@@ -209,7 +210,8 @@ pub fn print() {
     {
         use counters::*;
         use std::fmt::Write;
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::atomic64::AtomicU64;
         let mut s = String::from("MOSTAT");
         let mut arr = |n: &str, a: &[AtomicU64]| {
             let v: Vec<String> = a.iter().map(|x| x.load(Relaxed).to_string()).collect();

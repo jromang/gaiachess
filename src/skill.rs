@@ -31,7 +31,8 @@
 //! measures them (`tools/skill/`) are written up in `vault/recherche/Niveaux de jeu.md`.
 
 use crate::types::{MAX_PLY, Move, SCORE_EVAL_MAX, SCORE_TB_WIN_IN_MAX};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
+use crate::atomic64::AtomicU64;
 
 /// Weakest setting: a first opponent for someone who has just learned the moves.
 pub const MIN_LEVEL: i32 = 1;

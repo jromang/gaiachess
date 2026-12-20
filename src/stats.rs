@@ -42,6 +42,11 @@ pub fn db(depth: i32) -> usize {
     depth.clamp(0, 7) as usize
 }
 
+/// Doubt counters: four readings (main search and quiescence, tables alone and with the
+/// head) by evaluation bucket.
+#[cfg(feature = "stats")]
+const DOUBT_CELLS: usize = 4 * crate::doubt::BUCKETS;
+
 /// Per-technique counters bucketed by remaining depth (bucket 7 = depth >= 7).
 #[cfg(feature = "stats")]
 pub struct TechDepth {
@@ -166,6 +171,15 @@ define_stats! {
     lazy_evals: u64;
     /// Nodes where the TT-cached eval was reused instead of evaluating.
     tt_eval_reused: u64;
+    /// Doubt (`doubt.rs`) by evaluation bucket — nodes, the summed relative sizes down
+    /// and up before centring, then once centred: for each of [main search with the
+    /// tables alone, with the head; quiescence likewise], `BUCKETS` entries. The means
+    /// before centring are what the centring factors bring back to the average node.
+    doubt_nodes: [u64; DOUBT_CELLS];
+    doubt_down: [u64; DOUBT_CELLS];
+    doubt_up: [u64; DOUBT_CELLS];
+    doubt_centred_down: [u64; DOUBT_CELLS];
+    doubt_centred_up: [u64; DOUBT_CELLS];
     /// NNUE forward passes, and the non-zero 4-byte input groups their sparse L1
     /// read: the ratio is what reordering the feature transformer can shrink.
     nnz_evals: u64;
@@ -255,6 +269,10 @@ define_stats! {
     nmp: TechDepth;
     /// NMP verification searches (fail-high at depth >= NMP_VERIF_DEPTH).
     nmp_verif_runs: u64;
+    /// Null searches that failed low within `NMP_NEAR_MISS_MARGIN` of beta (node reduced by one ply).
+    nmp_near_miss: u64;
+    /// Upcoming repetitions that taught the draw to the correction tables.
+    rep_corr_updates: u64;
     /// ProbCut by depth: tried = move loop entered, cut = returned.
     probcut: TechDepth;
     /// Small ProbCut by depth: tried = a TT lower bound deep enough, cut = returned.
@@ -330,6 +348,20 @@ pub fn move_category(
 
 #[cfg(feature = "stats")]
 impl SearchStats {
+    /// One node's doubt for the centring counters: `site` 0 = main search, 2 = quiescence.
+    #[inline]
+    pub fn doubt_tally(&mut self, site: usize, reading: &crate::doubt::Reading) {
+        if let Some(raw) = reading.raw {
+            debug_assert!(site + (reading.head as usize) < 4 && reading.bucket < crate::doubt::BUCKETS);
+            let k = (site + reading.head as usize) * crate::doubt::BUCKETS + reading.bucket;
+            self.doubt_nodes[k] += 1;
+            self.doubt_down[k] += raw[0] as u64;
+            self.doubt_up[k] += raw[1] as u64;
+            self.doubt_centred_down[k] += (reading.doubt.down + crate::doubt::NEUTRAL) as u64;
+            self.doubt_centred_up[k] += (reading.doubt.up + crate::doubt::NEUTRAL) as u64;
+        }
+    }
+
     /// Human-readable summary (percentages and per-depth tables).
     /// Kept under ~60 lines so it fits a terminal and an LLM context.
     pub fn emit_text(&self) -> String {
@@ -402,6 +434,34 @@ impl SearchStats {
             pct(self.tt_move_available, self.tt_probes),
             self.tt_stores
         );
+
+        // Doubt: mean relative sizes before centring (256 = the offline sample's average)
+        // and once centred, then the raw sums by evaluation bucket for doubt_centre.py
+        for (k, site) in ["main table", "main head", "qs table", "qs head"].iter().enumerate() {
+            let cells = k * crate::doubt::BUCKETS..(k + 1) * crate::doubt::BUCKETS;
+            let nodes: u64 = self.doubt_nodes[cells.clone()].iter().sum();
+            if nodes > 0 {
+                let mean = |sums: &[u64; DOUBT_CELLS]| sums[cells.clone()].iter().sum::<u64>() as f64 / nodes as f64;
+                let _ = writeln!(
+                    out,
+                    "doubt        {site:<10} nodes {nodes}  down {:.1}  up {:.1}  centred {:.1} {:.1}",
+                    mean(&self.doubt_down),
+                    mean(&self.doubt_up),
+                    mean(&self.doubt_centred_down),
+                    mean(&self.doubt_centred_up)
+                );
+                for (name, sums) in [
+                    ("nodes", &self.doubt_nodes),
+                    ("down", &self.doubt_down),
+                    ("up", &self.doubt_up),
+                    ("centred-down", &self.doubt_centred_down),
+                    ("centred-up", &self.doubt_centred_up),
+                ] {
+                    let row: Vec<String> = sums[cells.clone()].iter().map(|v| v.to_string()).collect();
+                    let _ = writeln!(out, "doubt-cells  {site:<10} {name} {}", row.join(" "));
+                }
+            }
+        }
 
         // Eval
         let _ = writeln!(
@@ -501,8 +561,13 @@ impl SearchStats {
         let _ = writeln!(out, "{}", tech("smallpc", &self.small_probcut));
         let _ = writeln!(
             out,
-            "nmp verif    {}  iir {}  hindsight +{} -{}",
-            self.nmp_verif_runs, self.iir_applied, self.hindsight_inc, self.hindsight_dec
+            "nmp verif    {}  near-miss {}  rep-corr {}  iir {}  hindsight +{} -{}",
+            self.nmp_verif_runs,
+            self.nmp_near_miss,
+            self.rep_corr_updates,
+            self.iir_applied,
+            self.hindsight_inc,
+            self.hindsight_dec
         );
         let _ = writeln!(
             out,
@@ -556,7 +621,8 @@ impl SearchStats {
 /// only this infrastructure is permanent. Both functions return their
 /// argument so they can wrap a sub-expression in place.
 pub mod dbg {
-    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
+    use crate::atomic64::{AtomicI64, AtomicU64};
 
     pub const SLOTS: usize = 32;
 

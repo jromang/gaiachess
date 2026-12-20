@@ -1,10 +1,10 @@
 //! NNUE evaluation: efficiently updatable neural network.
 //!
-//! Architecture GaiaNet-T7:
+//! Architecture GaiaNet-T9:
 //!   ```text
 //!   Position
 //!     |
-//!     +-- K32Q2 piece-square block (32 king buckets x opponent queen x 704 = 45,056, i8)
+//!     +-- K32H3 piece-square block (3 heavy-material states x 32 king buckets x 704 = 67,584, i8)
 //!     +-- Pawn pairs (4,560, i8, 3-file window) + pairwise threats (59,808, i8)
 //!     |     -> [Accumulator i16[1024] x 2 perspectives: all three summed, updated in one
 //!     |         pass per move; Finny cache for the piece squares, pawn-pair cache]
@@ -14,16 +14,17 @@
 //!              -> L2 dense (64->64, dpbusd) -> gate g[32], value v[32]
 //!              -> h = (g·g·v) >> 14, signed
 //!              -> L3 (concat(u8[64], h[32]) -> 1) + skip (l1[30] - l1[31])
-//!              x 32 layer stacks, integer from end to end -> centipawns
+//!              x 192 layer stacks, integer from end to end -> centipawns
+//!              -> two more rows of L3, read on demand: the doubt (down, up)
 //!   ```
 //!
 //! Submodules:
-//!   - `features`: K32Q2 indexing (32 king buckets, opponent queen, horizontal mirroring)
+//!   - `features`: K32H3 indexing (heavy-material state, 32 king buckets, horizontal mirroring)
 //!   - `threats`: pairwise threat features (59,808), incremental dirty updates
 //!   - `move_threats`: the threat changes of a move, recorded when its ply is first needed
 //!   - `pawn_pairs`: 3-file pawn-pawn relations (4,560)
 //!   - `accumulator`: the accumulator, piece-square changes of a move, Finny cache
-//!   - `network`: NNUEParams struct (~114 MB), weight loading
+//!   - `network`: NNUEParams struct (~136 MB), weight loading
 //!   - `forward`: forward pass helpers (NNZ, reference evaluation for the tests)
 //!   - `simd`: SIMD primitives (AVX-512 > AVX2 > NEON > scalar)
 //!
@@ -67,15 +68,19 @@ use threats::PawnPairCache;
 /// King buckets: one per square of files a-d (see features::KING_BUCKETS).
 pub const KING_BUCKET_COUNT: usize = 32;
 
-/// States of the opponent's queen: absent, present.
-pub const QUEEN_STATES: usize = 2;
+/// Heavy-material states of a perspective: no rook or queen on the board; some, but
+/// no queen of the opponent; a queen of the opponent (see `features::state`).
+pub const PSQ_STATES: usize = 3;
 
-/// Piece-square blocks: a king bucket and the opponent queen's state.
-pub const PSQ_BLOCKS: usize = KING_BUCKET_COUNT * QUEEN_STATES;
+/// Piece-square blocks: a state and a king bucket.
+pub const PSQ_BLOCKS: usize = PSQ_STATES * KING_BUCKET_COUNT;
 
 /// Features per block: 10 planes of pawn to queen (both sides) and one plane for
 /// both kings, 64 squares each.
 pub const PSQ_PER_BLOCK: usize = 11 * 64;
+
+/// Features per state: its 32 blocks, contiguous.
+pub const PSQ_PER_STATE: usize = KING_BUCKET_COUNT * PSQ_PER_BLOCK;
 
 /// Total piece-square feature transformer input size.
 pub const PSQ_SIZE: usize = PSQ_BLOCKS * PSQ_PER_BLOCK;
@@ -98,7 +103,7 @@ pub const THREAT_INPUT_SIZE: usize = PAWN_PAIR_SIZE + THREAT_FEATURE_COUNT;
 /// Feature transformer output / L1 input size (per perspective).
 pub const L1_SIZE: usize = 1024;
 
-const _: () = assert!(PSQ_SIZE == 45_056);
+const _: () = assert!(PSQ_SIZE == 67_584);
 const _: () = assert!(PAWN_PAIR_SIZE == 4_560);
 const _: () = assert!(THREAT_FEATURE_COUNT == 59_808);
 const _: () = assert!(THREAT_INPUT_SIZE == 64_368);
@@ -119,8 +124,17 @@ pub const GATED: usize = L2_OUT / 2;
 /// L3 inputs: the L1 activations, then the gated L2 outputs.
 pub const L3_IN: usize = A1_SIZE + GATED;
 
-/// Number of layer stacks: piece count buckets × queens on the board.
-pub const STACKS: usize = 32;
+/// Number of layer stacks: piece count bands × queens on the board × pawn layout ×
+/// whether a side has two officers (see `stack`).
+pub const STACKS: usize = 192;
+
+/// Outputs of the last layer beside the evaluation: the doubt, down then up.
+pub const DOUBT_OUTPUTS: usize = 2;
+
+/// Default doubt scale (internal score units per network unit): the cap of the
+/// excursions the doubt rows are trained on. Written in the network file's metadata
+/// by the trainer and read from there.
+pub const DOUBT_SCALE: i32 = 400;
 
 /// The output of L1 that the skip connection reads positively, then negatively.
 pub const SKIP_POS: usize = L1_OUT - 2;
@@ -150,18 +164,27 @@ pub const GATE_SHIFT: i32 = 14;
 /// The network output and the skip: weights ×128 on inputs of unit 128.
 pub const OUTPUT_ONE: i64 = 1 << 14;
 
-/// Default output scale (centipawns per network unit), written in every T7 file's
-/// metadata and read from there; the trainer's `eval_scale`.
+/// Default output scale (centipawns per network unit), written in every network
+/// file's metadata and read from there; the trainer's `eval_scale`.
 pub const NETWORK_SCALE: i32 = 287;
 
 // ============================================================
 // Layer stack selection
 // ============================================================
 
-/// The layer stack of a position: its piece count (kings and pawns included) in eight
-/// bands, then whether the side to move and its opponent each have a queen.
-/// `((pieces − 1) / 4) × 4 + 2 · [queen of the side to move] + [queen of the other]`.
-pub const STACK_SCHEME: [usize; 3] = [4, 2, 1];
+/// The layer stack of a position, four keys in mixed radix, the last one fastest:
+///
+/// - its piece count (kings and pawns included) in eight bands of `STACK_SCHEME[0]`;
+/// - whether the side to move and its opponent each have a queen
+///   (`STACK_SCHEME[1] · [queen of the side to move] + STACK_SCHEME[2] · [queen of the
+///   other]`, four values);
+/// - the pawn layout, `STACK_SCHEME[3]` values: pawns on both halves of the board
+///   (files a-d, files e-h), on one half only, no pawn;
+/// - whether a side has `STACK_SCHEME[4]` officers or more (knights, bishops, rooks,
+///   queens).
+///
+/// `((band × 4 + queens) × 3 + layout) × 2 + officers`.
+pub const STACK_SCHEME: [usize; 5] = [4, 2, 1, 3, 2];
 
 // ============================================================
 // Network struct
@@ -170,15 +193,15 @@ pub const STACK_SCHEME: [usize; 3] = [4, 2, 1];
 /// Per-thread NNUE state: the accumulator stack and the caches that refresh it.
 ///
 /// Updated incrementally when possible (the moves since the nearest accurate ancestor,
-/// one pass each), refreshed from the caches when a king moves or the opponent's queen
-/// appears or disappears: the piece-square block of that perspective changes.
+/// one pass each), refreshed from the caches when a king moves or the heavy-material
+/// state changes: the piece-square block of that perspective changes.
 pub struct Network {
     /// Current ply index in the accumulator stack.
     index: usize,
     /// Accumulator stack: one per ply (pre-allocated).
     accumulators: Box<[Accumulator]>,
     /// Finny table: the bias plus the piece-square part per (perspective, king square,
-    /// opponent queen).
+    /// heavy-material state).
     cache: FinnyTable,
     /// Pawn-pair sums per (perspective, mirrored), the start of every full threat recompute.
     pawn_cache: PawnPairCache,
@@ -200,20 +223,20 @@ enum Plan {
     /// The moves since this accurate ancestor, applied one pass each.
     Chain(usize),
     /// The move into this ply changed the side's piece-square block (its king moved
-    /// within the same half, or the opponent's queen appeared or disappeared), from an
-    /// accurate parent: the parent with its piece-square part swapped for the new
-    /// block's, plus the move's threats.
+    /// within the same half, or its heavy-material state changed), from an accurate
+    /// parent: the parent with its piece-square part swapped for the new block's, plus
+    /// the move's threats.
     BlockSwap,
     /// From the caches: the piece-square part, the pawn pairs, every threat.
     Full,
 }
 
 /// Whether the move recorded in `delta` changes the piece-square block of
-/// `perspective`: its king lands on another square or half, or the presence of the
-/// opponent's queen flips. Nothing of the piece-square part carries over.
+/// `perspective`: its king lands on another square or half, or its heavy-material
+/// state changes. Nothing of the piece-square part carries over.
 #[inline]
 fn block_changes(delta: &AccDelta, perspective: Color) -> bool {
-    delta.queen_flip[perspective.index()]
+    delta.state_change[perspective.index()]
         || (delta.moved_piece.piece_type() == PieceType::King
             && delta.moved_piece.color() == perspective
             // Castling encodes `to` as the rook origin: ask where the king lands.
@@ -304,7 +327,7 @@ impl Network {
             mv,
             moved_piece,
             captured_piece,
-            queen_flip: queen_flips(pos, mv, moved_piece, captured_piece),
+            state_change: state_changes(pos, mv, moved_piece, captured_piece),
         };
     }
 
@@ -331,6 +354,56 @@ impl Network {
 
         self.ensure_all_updated(pos);
         self.forward(pos)
+    }
+
+    /// The feature transformer's output for `pos`, mover's half first: the 1024 pairwise
+    /// products the dense layers read. For offline analysis tools; the engine itself goes
+    /// through [`Network::evaluate`], which never materialises it outside the forward pass.
+    pub fn ft_output(&mut self, pos: &Position) -> network::Aligned<[u8; L1_SIZE]> {
+        debug_assert!(pos.checkers == 0, "NNUE ft_output: called while in check");
+        self.ensure_all_updated(pos);
+        let acc = &self.accumulators[self.index];
+        let mut out = core::mem::MaybeUninit::<network::Aligned<[u8; L1_SIZE]>>::uninit();
+        // SAFETY: `k` is the kernel instance this build was compiled for, and the
+        // activation writes every one of the `L1_SIZE` bytes.
+        unsafe {
+            kernels::k::activate_ft_into(&acc.values, pos.side_to_move, out.as_mut_ptr().cast::<u8>());
+            out.assume_init()
+        }
+    }
+
+    /// What the output layer reads for `pos`: the 64 activations of L1 and the 32 gated
+    /// values of L2, unit 128. For offline analysis tools, like [`Network::ft_output`].
+    pub fn head_inputs(&mut self, pos: &Position) -> ([u8; A1_SIZE], [i32; GATED]) {
+        let ft = self.ft_output(pos);
+        let mut nnz = [0u16; forward::NNZ_SIZE];
+        // SAFETY: `k` is the kernel instance this build was compiled for, `nnz` has the
+        // `NNZ_SIZE` slots `find_nnz` may write, and only its first `count` are read.
+        unsafe {
+            let count = forward::find_nnz(&ft, nnz.as_mut_ptr());
+            debug_assert!(count <= L1_SIZE / 4, "nnz count {count}");
+            let (a1, h) = kernels::k::head_inputs(self.params(), &ft, &nnz[..count], stack(pos));
+            (a1.0, h.0)
+        }
+    }
+
+    /// Everything the network says of `pos`: its evaluation in centipawns, as
+    /// [`Network::evaluate`], and its two doubt outputs (down, up) in internal score
+    /// units, unclamped; the doubts are 0 for a network trained without them. For
+    /// offline tools: the search reads the doubt through `crate::doubt`.
+    pub fn outputs(&mut self, pos: &Position) -> (i32, [i32; DOUBT_OUTPUTS]) {
+        let ft = self.ft_output(pos);
+        let params = self.params();
+        let mut nnz = [0u16; forward::NNZ_SIZE];
+        // SAFETY: as in `head_inputs`.
+        let (out, doubt) = unsafe {
+            let count = forward::find_nnz(&ft, nnz.as_mut_ptr());
+            debug_assert!(count <= L1_SIZE / 4, "nnz count {count}");
+            kernels::k::dense_outputs(params, &ft, &nnz[..count], stack(pos))
+        };
+        let scale = params.doubt_scale();
+        let units = |d: i32| if scale == 0 { 0 } else { to_centipawns(d, scale) };
+        (to_centipawns(out, params.output_scale()), [units(doubt[0]), units(doubt[1])])
     }
 
     /// How perspective `pov` of the current ply gets up to date: walk back to the
@@ -483,7 +556,7 @@ impl Network {
     }
 
     /// The move into the current ply changed the piece-square block of `pov` (its king
-    /// moved within the same half, or the opponent's queen appeared or disappeared).
+    /// moved within the same half, or its heavy-material state changed).
     /// The threats and pawn pairs carry over from the parent: its sums, minus the
     /// piece-square part of the old block, plus that of the new one (both brought by
     /// the Finny table to the position they stand for), plus the move's threat rows.
@@ -550,8 +623,8 @@ impl Network {
     }
 
     /// Recompute perspective `pov` of the current ply from the caches: the Finny
-    /// entry for its king and the opponent queen, the pawn pairs of its half, every
-    /// active threat.
+    /// entry for its king and its heavy-material state, the pawn pairs of its half,
+    /// every active threat.
     fn refresh_full(&mut self, pos: &Position, pov: usize) {
         let params = self.params();
         let perspective = if pov == 0 { Color::White } else { Color::Black };
@@ -619,25 +692,43 @@ pub fn to_centipawns(out: i32, scale: i32) -> i32 {
     ((out as i64 * scale as i64) / OUTPUT_ONE) as i32
 }
 
-/// For each perspective, whether the move flips the presence of the queen of the
-/// perspective's opponent: it captures that side's last queen, or it promotes the
-/// first queen of a side that had none. Read on the board before the move.
-fn queen_flips(pos: &Position, mv: Move, moved: Piece, captured: Piece) -> [bool; 2] {
-    let mut flips = [false; 2];
-    if captured != Piece::NONE && captured.piece_type() == PieceType::Queen {
-        let side = captured.color();
-        if pos.pieces[captured.index()].count_ones() == 1 {
-            // `side` is the opponent of the other perspective.
-            flips[(!side).index()] = true;
+/// For each perspective, whether the move changes its heavy-material state
+/// (`features::state`): it takes a rook or a queen, or promotes to one, and the
+/// count that decides the state passes zero. Read on the board before the move.
+fn state_changes(pos: &Position, mv: Move, moved: Piece, captured: Piece) -> [bool; 2] {
+    let heavy_capture = captured != Piece::NONE
+        && matches!(captured.piece_type(), PieceType::Rook | PieceType::Queen);
+    let heavy_promotion = mv.move_type() == MT_PROMOTION
+        && matches!(mv.promo_type(), PieceType::Rook | PieceType::Queen);
+    // Nearly every move: nothing to count.
+    if !heavy_capture && !heavy_promotion {
+        return [false; 2];
+    }
+
+    let count = |pt: PieceType, c: Color| pos.pieces[Piece::new(pt, c).index()].count_ones();
+    let mut queens = [count(PieceType::Queen, Color::White), count(PieceType::Queen, Color::Black)];
+    let mut heavy = queens[0] + queens[1] + count(PieceType::Rook, Color::White) + count(PieceType::Rook, Color::Black);
+    let before = [
+        features::state_of_counts(queens[1], heavy),
+        features::state_of_counts(queens[0], heavy),
+    ];
+    if heavy_capture {
+        heavy -= 1;
+        if captured.piece_type() == PieceType::Queen {
+            queens[captured.color().index()] -= 1;
         }
     }
-    if mv.move_type() == MT_PROMOTION && mv.promo_type() == PieceType::Queen {
-        let side = moved.color();
-        if pos.pieces[Piece::new(PieceType::Queen, side).index()] == 0 {
-            flips[(!side).index()] = true;
+    if heavy_promotion {
+        heavy += 1;
+        if mv.promo_type() == PieceType::Queen {
+            queens[moved.color().index()] += 1;
         }
     }
-    flips
+    let after = [
+        features::state_of_counts(queens[1], heavy),
+        features::state_of_counts(queens[0], heavy),
+    ];
+    [before[0] != after[0], before[1] != after[1]]
 }
 
 /// The accumulator of `pos` from scratch, element-wise and without the caches: the
@@ -676,16 +767,34 @@ impl Clone for Network {
 // Layer stack selection
 // ============================================================
 
+/// Files a to d: one half of the board for the pawn layout.
+const QUEEN_SIDE: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+
 /// Select the layer stack (see `STACK_SCHEME`).
 pub fn stack(pos: &Position) -> usize {
-    let [band_width, own_queen, their_queen] = STACK_SCHEME;
+    let [band_width, own_queen, their_queen, layouts, officers] = STACK_SCHEME;
     let stm = pos.side_to_move;
+    let bb = |pt: PieceType, c: Color| pos.pieces[Piece::new(pt, c).index()];
     let pieces = pos.occupied().count_ones() as usize;
     debug_assert!((2..=32).contains(&pieces), "stack: {pieces} pieces");
     let band = (pieces - 1) / band_width;
-    let ours = pos.pieces[Piece::new(PieceType::Queen, stm).index()] != 0;
-    let theirs = pos.pieces[Piece::new(PieceType::Queen, !stm).index()] != 0;
-    let s = band * 4 + own_queen * ours as usize + their_queen * theirs as usize;
+    let ours = bb(PieceType::Queen, stm) != 0;
+    let theirs = bb(PieceType::Queen, !stm) != 0;
+    let queens = own_queen * ours as usize + their_queen * theirs as usize;
+
+    let pawns = bb(PieceType::Pawn, Color::White) | bb(PieceType::Pawn, Color::Black);
+    let layout = if pawns == 0 {
+        2
+    } else {
+        !((pawns & QUEEN_SIDE != 0) && (pawns & !QUEEN_SIDE != 0)) as usize
+    };
+    let officers_of = |c: Color| {
+        (bb(PieceType::Knight, c) | bb(PieceType::Bishop, c) | bb(PieceType::Rook, c) | bb(PieceType::Queen, c))
+            .count_ones() as usize
+    };
+    let many = officers_of(Color::White).max(officers_of(Color::Black)) >= officers;
+
+    let s = ((band * 4 + queens) * layouts + layout) * 2 + many as usize;
     debug_assert!(s < STACKS, "stack {s} >= STACKS {STACKS}");
     s
 }
@@ -706,21 +815,31 @@ mod tests {
     }
 
     /// Pins the layer-stack scheme on known positions; the trainer pins the SAME
-    /// expectations on its side (tools/trainer8/src/outputs.rs).
+    /// expectations on its side (tools/trainer9/src/outputs.rs).
     #[test]
-    fn the_stack_follows_piece_count_and_queens() {
+    fn the_stack_follows_its_four_keys() {
+        // ((band × 4 + queens) × 3 + layout) × 2 + officers
+        let key = |band: usize, queens: usize, layout: usize, many: usize| ((band * 4 + queens) * 3 + layout) * 2 + many;
         let cases = [
-            // startpos: 32 pieces → band 7, both queens → 7*4 + 3
-            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 31),
-            // bare kings: band 0, no queen
-            ("4k3/8/8/8/8/8/8/4K3 w - - 0 1", 0),
+            // startpos: 32 pieces → band 7, both queens, pawns on both halves, officers
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", key(7, 3, 0, 1)),
+            // bare kings: band 0, no queen, no pawn, no officer
+            ("4k3/8/8/8/8/8/8/4K3 w - - 0 1", key(0, 0, 2, 0)),
             // white queen, black to move: the queen is the opponent's
-            ("4k3/8/8/8/8/8/8/3QK3 b - - 0 1", 1),
-            ("4k3/8/8/8/8/8/8/3QK3 w - - 0 1", 2),
-            // KQvKQ: 4 pieces → band 0, both queens
-            ("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1", 3),
-            // 18 pieces → band 4
-            ("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1", 16),
+            ("4k3/8/8/8/8/8/8/3QK3 b - - 0 1", key(0, 1, 2, 0)),
+            ("4k3/8/8/8/8/8/8/3QK3 w - - 0 1", key(0, 2, 2, 0)),
+            // KQvKQ: 4 pieces → band 0, both queens, one officer each
+            ("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1", key(0, 3, 2, 0)),
+            // 20 pieces → band 4, Black has two rooks
+            ("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1", key(4, 0, 0, 1)),
+            // pawns on the files a-d only, then e-h only: one half
+            ("4k3/pp6/8/8/8/8/2PP4/4K3 w - - 0 1", key(1, 0, 1, 0)),
+            ("4k3/6pp/8/8/8/8/4PP2/4K3 w - - 0 1", key(1, 0, 1, 0)),
+            // one pawn on each half
+            ("4k3/p7/8/8/8/8/7P/4K3 w - - 0 1", key(0, 0, 0, 0)),
+            // two officers on one side are enough, one on each side is not
+            ("4k3/8/8/8/8/8/8/1NB1K3 w - - 0 1", key(0, 0, 2, 1)),
+            ("2b1k3/8/8/8/8/8/8/1N2K3 w - - 0 1", key(0, 0, 2, 0)),
         ];
         for (fen, want) in cases {
             let pos = Position::from_fen(fen).unwrap();
@@ -728,32 +847,44 @@ mod tests {
         }
     }
 
-    /// The presence of the opponent's queen is part of the piece-square block: a move
-    /// that takes the last queen, or promotes the first one, flips it for the other
-    /// side, and only then.
+    /// The heavy-material state is part of the piece-square block: a move changes it
+    /// for a side exactly when the state of the position after it differs.
     #[test]
-    fn queen_flips_are_recorded_for_the_other_side_only() {
-        // White takes Black's only queen: Black's queen disappears for White.
-        let pos = Position::from_fen("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
-        let mv = Move::new(Square::D1, Square::D8);
-        let flips = queen_flips(&pos, mv, pos.piece_on(Square::D1), pos.piece_on(Square::D8));
-        assert_eq!(flips, [true, false]);
-
-        // Black has two queens: taking one flips nothing.
-        let pos = Position::from_fen("3qk2q/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
-        let flips = queen_flips(&pos, mv, pos.piece_on(Square::D1), pos.piece_on(Square::D8));
-        assert_eq!(flips, [false, false]);
-
-        // White promotes its first queen: White's queen appears for Black.
-        let pos = Position::from_fen("7k/4P3/8/8/8/8/8/4K3 w - - 0 1").unwrap();
-        let mv = Move::new_promotion(Square::E7, Square::E8, PieceType::Queen);
-        let flips = queen_flips(&pos, mv, pos.piece_on(Square::E7), Piece::NONE);
-        assert_eq!(flips, [false, true]);
-
-        // An underpromotion flips nothing.
-        let mv = Move::new_promotion(Square::E7, Square::E8, PieceType::Rook);
-        let flips = queen_flips(&pos, mv, pos.piece_on(Square::E7), Piece::NONE);
-        assert_eq!(flips, [false, false]);
+    fn state_changes_are_those_of_the_position_after_the_move() {
+        let cases: [(&str, Move, [bool; 2]); 8] = [
+            // White takes Black's only queen: no queen against White any more.
+            ("3qk3/8/8/8/8/8/8/3QK3 w - - 0 1", Move::new(Square::D1, Square::D8), [true, false]),
+            // Black has two queens: taking one changes nothing.
+            ("3qk2q/8/8/8/8/8/8/3QK3 w - - 0 1", Move::new(Square::D1, Square::D8), [false, false]),
+            // White promotes its first queen: a queen against Black, a heavy piece for White.
+            ("7k/4P3/8/8/8/8/8/4K3 w - - 0 1", Move::new_promotion(Square::E7, Square::E8, PieceType::Queen), [true, true]),
+            // The first rook: both sides leave the state without heavy pieces.
+            ("7k/4P3/8/8/8/8/8/4K3 w - - 0 1", Move::new_promotion(Square::E7, Square::E8, PieceType::Rook), [true, true]),
+            // A knight: nothing.
+            ("7k/4P3/8/8/8/8/8/4K3 w - - 0 1", Move::new_promotion(Square::E7, Square::E8, PieceType::Knight), [false, false]),
+            // The last heavy piece is taken by a minor piece: both sides fall to 0.
+            ("4k3/3r4/8/1B6/8/8/8/4K3 w - - 0 1", Move::new(Square::B5, Square::D7), [true, true]),
+            // A rook takes the last queen: the queen's side still faces heavy material.
+            ("3qk3/8/8/8/8/8/8/3RK3 w - - 0 1", Move::new(Square::D1, Square::D8), [true, false]),
+            // A rook is promoted beside a queen: nothing passes zero.
+            ("3q3k/4P3/8/8/8/8/8/4K3 w - - 0 1", Move::new_promotion(Square::E7, Square::E8, PieceType::Rook), [false, false]),
+        ];
+        for (fen, mv, _) in &cases {
+            let mut pos = Position::from_fen(fen).unwrap();
+            let before = [features::state(&pos.pieces, Color::White), features::state(&pos.pieces, Color::Black)];
+            let moved = pos.piece_on(mv.from_sq());
+            let captured = pos.piece_on(mv.to_sq());
+            let got = state_changes(&pos, *mv, moved, captured);
+            pos.make_move(*mv);
+            let after = [features::state(&pos.pieces, Color::White), features::state(&pos.pieces, Color::Black)];
+            assert_eq!(got, [before[0] != after[0], before[1] != after[1]], "{fen} {mv:?}");
+        }
+        // And the flags themselves, as written above.
+        for (fen, mv, want) in &cases {
+            let pos = Position::from_fen(fen).unwrap();
+            let got = state_changes(&pos, *mv, pos.piece_on(mv.from_sq()), pos.piece_on(mv.to_sq()));
+            assert_eq!(got, *want, "{fen} {mv:?}");
+        }
     }
 
     #[test]
@@ -825,7 +956,7 @@ mod tests {
             mv: Move::new_with_type(Square::G1, Square::H1, MT_CASTLING),
             moved_piece: Piece::WHITE_KING,
             captured_piece: Piece::NONE,
-            queen_flip: [false; 2],
+            state_change: [false; 2],
         };
         assert!(!block_changes(&delta, Color::White));
 
@@ -836,13 +967,12 @@ mod tests {
         };
         assert!(block_changes(&crossing, Color::White));
 
-        // A queen flip changes the block of the side that sees it, and only that one.
+        // A state change moves the block of the side it is recorded for, and only that one.
         let flip = AccDelta {
             mv: Move::new(Square::D1, Square::D8),
             moved_piece: Piece::WHITE_QUEEN,
             captured_piece: Piece::BLACK_QUEEN,
-            queen_flip: [true, false],
-            ..delta
+            state_change: [true, false],
         };
         assert!(block_changes(&flip, Color::White));
         assert!(!block_changes(&flip, Color::Black));

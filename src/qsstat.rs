@@ -35,7 +35,8 @@ pub fn print() {}
 mod imp {
     use std::cell::Cell;
     use std::fmt::Write;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::Ordering::Relaxed;
+    use crate::atomic64::AtomicU64;
 
     /// Who called the quiescence: the index of the per-caller counters.
     pub const K_LEAF: u8 = 0;
