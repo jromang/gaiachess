@@ -58,7 +58,13 @@ for component in cuda_nvcc cuda_cudart cuda_crt libnvvm cccl; do
     }
     rm -rf "${WORK:?}/$name"
     if [ "$EXT" = zip ]; then
-        unzip -q "$file" -d "$WORK"
+        # The Git Bash of the Windows runners lost unzip (v4.5.2, 2026-12-20): Python's
+        # zipfile does the same job and is on every runner.
+        if command -v unzip > /dev/null; then
+            unzip -q "$file" -d "$WORK"
+        else
+            "$(command -v python3 || command -v python)" -m zipfile -e "$file" "$WORK"
+        fi
     else
         tar -xf "$file" -C "$WORK"
     fi

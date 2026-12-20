@@ -32,10 +32,10 @@ jobs:
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
           ## What's new in 4.5.2
 
-          - **New network** (`gaianet-t9`): a new architecture, GaiaNet-T9. Its first layer also knows which heavy pieces are left on the board, and its output is chosen among 192 heads instead of 32, by piece count, queens, pawn layout and officers.
-          - **Stronger search**: a draw by repetition that the side to move can force is now learned by the evaluation correction; late-move reductions and their follow-up adjustments work in fractions of a ply; a null move that fails by a small margin shortens the rest of the node; the pawn-structure correction depends on which sides still have a queen; refined move ordering and transposition-table cutoffs.
-          - **Studio for Linux**: the `studio` interface now ships for Linux x86-64 too (glibc 2.35 or later: Ubuntu 22.04, Debian 12 and newer).
-          - The win/draw/loss figures shown during analysis are recalibrated for the new network.
+          - **New network** (`gaianet-t9`), on a new, wider architecture.
+          - **Stronger search**: repetitions, reductions, null move and history refined.
+          - **Studio for Linux** (x86-64, glibc 2.35 or later).
+          - **Embedded target**: Gaia now builds for the ESP32-P4 microcontroller (`embedded` feature, with smaller tables), with its own compact network architecture (`nnue-p4`).
 
           ## Download
 
